@@ -23,6 +23,7 @@ import 'novels/restore_activation.dart';
 import 'comics/comic_http.dart';
 import 'persistent_state.dart';
 import 'scrape_service.dart';
+import 'review_service.dart';
 
 import 'http/response.dart';
 import 'http/api_router.dart';
@@ -68,11 +69,7 @@ class NasHealthServer {
         _artworkService = artworkService ?? NasArtworkService(config.dataDir),
         _backupService = backupService ?? NasBackupService(config.dataDir),
         _logger = logger ?? NasDiagnosticLogger(),
-        _scrapeWorker = scrapeWorker ??
-            NasProcessScrapeWorker(
-                script: config.scraperScript,
-                dataDir: '${config.dataDir}/scraper',
-                node: config.scraperNode),
+        _scrapeWorker = scrapeWorker,
         _aiMetadataClient =
             aiMetadataClient ?? const NasDisabledAiMetadataClient(),
         _mdcngActorSource = mdcngActorSource ??
@@ -103,7 +100,7 @@ class NasHealthServer {
 
   final NasMdcngActorSource? _mdcngActorSource;
 
-  final NasScrapeWorker _scrapeWorker;
+  final NasScrapeWorker? _scrapeWorker;
 
   NasScrapeService? _scraper;
 
@@ -152,10 +149,12 @@ class NasHealthServer {
       await _restoreActivation!.recoverIncompleteActivation();
     }
     await _libraryDatabase.open();
-    _scraper = NasScrapeService(
-        _libraryDatabase, _artworkService, _scrapeWorker,
-        cacheDir: '${config.dataDir}/scraper', logger: _logger)
-      ..start();
+    // Legacy workers are opt-in only. Production never starts pending jobs.
+    if (_scrapeWorker case final worker?) {
+      _scraper = NasScrapeService(_libraryDatabase, _artworkService, worker,
+          cacheDir: '${config.dataDir}/scraper', logger: _logger)
+        ..start();
+    }
     await _backupService.recoverIncomplete();
     await _initializeNovelServices();
     await _initializeComicServices();
@@ -263,6 +262,7 @@ class NasHealthServer {
         restoredDirectory: isolated,
         enterMaintenance: () async {
           _maintenance = true;
+          _scrapingApi.review?.clear();
           await _scraper?.close();
           _diskWork.accepting = false;
           await _mdcngMovies.activeTask;
@@ -315,6 +315,7 @@ class NasHealthServer {
     await _scraper?.close();
     _scraper = null;
     await _diskWork.drain();
+    _scrapingApi.review?.clear();
     _mdcngMovies.clear();
     await server?.close(force: true);
     await _libraryDatabase.close();
@@ -506,6 +507,7 @@ class NasHealthServer {
         'tags': true,
         'mdcngNfo': true,
         'builtinScraping': _scraper?.available ?? false,
+        'sourceReview': true,
         'mdcngNfoBatch': true,
         'mdcngActors': mdcngActorAvailability.isAvailable,
         'profilePackages': true,
@@ -648,8 +650,9 @@ class NasHealthServer {
     backupCoordinator: () => _novelBackupCoordinator,
     presenter: _presenter,
   );
-  late final _scrapingApi =
-      NasScrapingHttpApi(_libraryDatabase, () => _scraper);
+  late final _scrapingApi = NasScrapingHttpApi(_libraryDatabase, () => _scraper,
+      review: ReviewService(_libraryDatabase, _artworkService,
+          readNfo: _mdcngMovies.reviewSource));
 
   late final _apiRouter = NasApiRouter(
     movies: _moviesApi,

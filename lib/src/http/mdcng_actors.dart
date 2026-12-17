@@ -273,7 +273,6 @@ class NasMdcngActorsHttpApi {
         failures.add({'taskId': record.taskId, 'code': outcome});
       }
     }
-    if (created + updated > 0) _libraryDatabase.reconcileScrapeActorMovies();
     await writeApiJson(request.response, HttpStatus.ok, {
       'data': {
         'created': created,
@@ -993,6 +992,7 @@ class NasMdcngActorsHttpApi {
         actorId: actor.id,
         sourceName: record.sourceName,
         profileKey: profile?.key ?? '',
+        reconcileMovies: false,
       );
       final audit = _libraryDatabase.addMdcngActorImport(
         actorId: actor.id,

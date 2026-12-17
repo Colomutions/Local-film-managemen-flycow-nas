@@ -65,7 +65,8 @@ Future<void> main() async {
         'birthMonth': '1996-04',
         'aliases': ['Test-Actor'],
         'gender': 'female',
-        'bodyType': '柔弱',
+        'bodyType': 'd杯',
+        'measurements': '91-56-88',
         'publisherIds': [publisherId],
         'photoAssetId': photoId,
       },
@@ -78,6 +79,23 @@ Future<void> main() async {
         'romanized name is saved when creating an actor');
     _expect(actor['birthDate'] == '1996-04-12',
         'full birth date is saved when creating an actor');
+    _expect(
+        actor['bodyType'] == 'D 罩杯' &&
+            actor['measurements'] == 'B91 / W56 / H88',
+        'legacy actor sizes are normalized when created');
+    for (final invalid in [
+      {'bodyType': '柔弱'},
+      {'bodyType': 'DD'},
+      {'measurements': 'B90 / H88'},
+      {'measurements': 'B88 / W60–62 / H88'},
+      {'measurements': 'B91 / W0 / H88'},
+    ]) {
+      final result = await _request(
+          baseUrl, 'PATCH', '/api/v1/admin/actors/$actorId',
+          token: token, body: invalid);
+      _expect(result.statusCode == HttpStatus.badRequest,
+          'reject invalid sizes $invalid');
+    }
     _expect(actor['movieCount'] == 0, 'new actor has no movie relation');
     _expect(
       (actor['publishers'] as List<dynamic>).isEmpty,
@@ -101,6 +119,8 @@ Future<void> main() async {
       token: token,
       body: {
         'heightCm': 168,
+        'bodyType': 'ｆ 罩杯',
+        'measurements': '101/60/90',
         'birthMonth': '1996-04',
         'birthDate': '1996-04-13',
         'romanizedName': 'Updated Romaji',
@@ -116,6 +136,18 @@ Future<void> main() async {
     _expect(
         updated.json['data']['age'] is int, 'age is derived from birth month');
 
+    _expect(
+        updated.json['data']['bodyType'] == 'F 罩杯' &&
+            updated.json['data']['measurements'] == 'B101 / W60 / H90',
+        'update normalizes full-width letters and numerical triples');
+    final cleared = await _request(
+        baseUrl, 'PATCH', '/api/v1/admin/actors/$actorId',
+        token: token, body: {'bodyType': null, 'measurements': ''});
+    _expect(
+        cleared.statusCode == HttpStatus.ok &&
+            cleared.json['data']['bodyType'] == null &&
+            cleared.json['data']['measurements'] == null,
+        'clear both optional attributes');
     final archived = await _request(
       baseUrl,
       'POST',

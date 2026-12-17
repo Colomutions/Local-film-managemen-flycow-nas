@@ -28,6 +28,7 @@ import 'novels/novel_repository.dart';
 export 'library_models.dart';
 
 part 'library/scrape_database.dart';
+part 'library/review_database.dart';
 part 'library/supplement_database.dart';
 part 'library/source_deletion.dart';
 
@@ -151,6 +152,7 @@ class NasLibraryDatabase {
       _database = database;
       _migrate();
       initializeScraping();
+      initializeReview();
       _initializeRevisions();
     } catch (_) {
       database.dispose();

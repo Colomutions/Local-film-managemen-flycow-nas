@@ -6,6 +6,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:xml/xml.dart';
 
 import '../auth.dart';
+import 'library_values.dart' show actorMeasurements;
 
 /// Read-only view of MDCNG's actor files.  This deliberately reads only the
 /// `config/data` mount and never opens MDCNG's config.json or writes back to
@@ -688,14 +689,7 @@ class NasMdcngActorProfile {
     return '${match.group(1)}-${month.toString().padLeft(2, '0')}';
   }
 
-  String? get measurements {
-    if (bust == null && waist == null && hip == null) return null;
-    return [
-      if (bust != null) 'B$bust',
-      if (waist != null) 'W$waist',
-      if (hip != null) 'H$hip',
-    ].join(' / ');
-  }
+  String? get measurements => actorMeasurements('$bust/$waist/$hip');
 }
 
 class NasMdcngActorProfileCandidate {

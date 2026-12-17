@@ -297,6 +297,6 @@ docker-compose.media.mdcng-actors.yml  单盘只读 + MDCNG 演员审核卷
 docker-compose.media-writable.yml  单盘可写媒体卷
 docker-compose.media-writable.mdcng-actors.yml  单盘可写 + MDCNG 演员审核卷
 ```
-## 内置刮削更新
+## 逐片资料审核
 
-WhatsAV 已作为内置资料来源集成到同一个 NAS 镜像，MDCNG 保留为可选导入。Windows 支持全库、当前分类、多选影片、单部影片及网站作品数前 1000 位演员的刮削入口；扫描和刮削是独立任务。部署与使用说明见 [内置刮削](docs/内置刮削.md)。
+Windows 和 Android 平板支持在影片详情或多选工具栏中审核 MDCNG、AVPeek、JAVTool 资料。新演员可逐人核实并随当前影片一起建立，也可在演员管理中单独建档。WhatsAV 后台采集已停用，保留历史数据。升级方法与覆盖规则见[逐片资料审核](docs/逐片资料审核.md)。

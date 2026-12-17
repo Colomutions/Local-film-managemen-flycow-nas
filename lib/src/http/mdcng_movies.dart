@@ -526,6 +526,55 @@ class NasMdcngMoviesHttpApi {
     }
   }
 
+  Future<Map<String, dynamic>> reviewSource(
+      String movieId, String episodeId) async {
+    final sources = await _mdcngSourcesForMovie(movieId);
+    final preferred = _libraryDatabase.preferredMdcngEpisodeIdForMovie(movieId);
+    final selected = episodeId.isNotEmpty
+        ? sources.where((s) => s.episode.id == episodeId).firstOrNull
+        : sources.where((s) => s.episode.id == preferred).firstOrNull ??
+            sources.firstOrNull;
+    if (selected == null) throw ArgumentError('当前影片没有可用的 MDCNG NFO');
+    const reader = MdcngNfoSidecarReader();
+    final side = await reader.readForVideo(selected.video);
+    final m = side.movie;
+    return {
+      'episodes': {for (final s in sources) s.episode.id: s.nfoFileName},
+      'episodeId': selected.episode.id,
+      'hash': side.nfoContentHash,
+      'file': side.nfoFileName,
+      'fields': <String, dynamic>{
+        'title': m.title,
+        'originalTitle': nasMdcngOriginalTitle(m),
+        'summary': m.plot ?? m.outline,
+        'catalogNumber': m.catalogNumber,
+        'publisher': m.publisher,
+        'releaseDate': m.releaseDate ?? m.premiered,
+        'maker': m.maker ?? m.studio,
+        'series': m.series ?? m.setName,
+        'label': m.label
+      }..removeWhere((k, v) => v == null || v.toString().trim().isEmpty),
+      'cast': [
+        for (final a in m.actors)
+          if (!['male', '男', '男优'].contains(a.type?.toLowerCase()))
+            <String, dynamic>{'name': a.name}
+      ],
+      'tags': m.tagsAndGenres,
+      'cover': side.artwork
+          .where((a) => a.kind == MdcngNfoArtworkKind.poster)
+          .firstOrNull
+          ?.kind
+          .wireName,
+      'gallery': [
+        for (final a in side.artwork)
+          if (a.kind != MdcngNfoArtworkKind.poster) a.kind.wireName
+      ],
+      'load': (String key) => reader.readArtworkBytes(
+          video: selected.video,
+          artwork: side.artwork.firstWhere((a) => a.kind.wireName == key)),
+    };
+  }
+
   Future<List<_MdcngSource>> _mdcngSourcesForMovie(
     String movieId, {
     bool firstOnly = false,

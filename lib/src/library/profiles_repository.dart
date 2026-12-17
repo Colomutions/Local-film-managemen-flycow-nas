@@ -695,11 +695,11 @@ class NasProfilesRepository {
       nullableTrimmed(birthMonth),
       heightCm,
       weightKg,
-      nullableTrimmed(measurements),
-      nullableTrimmed(bodyType),
+      _actorSize(measurements, actorMeasurements),
+      _actorSize(nullableTrimmed(bodyType) ?? cup, bodyTypeFromCup),
       nullableTrimmed(country),
       nullableTrimmed(birthplace),
-      nullableTrimmed(cup),
+      null,
       nullableTrimmed(careerPeriod),
       nullableTrimmed(debutMonth),
       nullableTrimmed(debutDescription),
@@ -714,9 +714,26 @@ class NasProfilesRepository {
     return findActor(id)!;
   }
 
+  String? _actorSize(String? raw, String? Function(String?) normalize) {
+    if (nullableTrimmed(raw) == null) return null;
+    return normalize(raw) ?? (throw ArgumentError('身材或三围格式不正确'));
+  }
+
   NasActor? updateActor(String actorId, Map<String, Object?> values) {
     if (findActor(actorId) == null) return null;
     if (values.isEmpty) return findActor(actorId);
+    values = Map.of(values);
+    if (values.containsKey('body_type') || values.containsKey('cup')) {
+      final raw =
+          values.containsKey('body_type') ? values['body_type'] : values['cup'];
+      values['body_type'] = _actorSize(raw as String?, bodyTypeFromCup);
+      // Do not let a legacy cup reappear after clearing the body type.
+      values['cup'] = null;
+    }
+    if (values.containsKey('measurements')) {
+      values['measurements'] =
+          _actorSize(values['measurements'] as String?, actorMeasurements);
+    }
     markScrapeManual('actor', actorId, values.keys);
     final assignments = <String>[];
     final parameters = <Object?>[];

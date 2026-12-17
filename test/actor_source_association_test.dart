@@ -136,8 +136,8 @@ Future<void> main() async {
     db.setScrapeSetting('actorAssociationVersion', 0);
     await db.close();
     await db.open();
-    check(db.actorsForMovie(movies[0].id).any((actor) => actor.id == late.id),
-        '升级时按已有出演名单补关联，无需重新联网刮削');
+    check(!db.actorsForMovie(movies[0].id).any((actor) => actor.id == late.id),
+        '升级不再按旧站演员名单自动补关联');
     stdout.writeln('actor_source_association_test: PASS');
   } finally {
     await service?.close();

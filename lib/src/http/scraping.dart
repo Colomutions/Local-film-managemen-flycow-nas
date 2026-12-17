@@ -3,17 +3,37 @@ import 'dart:io';
 
 import '../library_database.dart';
 import '../scrape_service.dart';
+import '../review_service.dart';
 
 import 'response.dart';
 
 /// HTTP adapter for the existing scrape service.
 class NasScrapingHttpApi {
-  NasScrapingHttpApi(this._libraryDatabase, this.scraper);
+  NasScrapingHttpApi(this._libraryDatabase, this.scraper, {this.review});
+  final ReviewService? review;
   final NasLibraryDatabase _libraryDatabase;
   final NasScrapeService? Function() scraper;
   NasScrapeService? get _scraper => scraper();
 
   Future<void> scrapingRequest(HttpRequest request) async {
+    if (request.method == 'POST' &&
+        request.uri.path == '/api/v1/admin/scraping/review' &&
+        review != null) {
+      final body = await readApiJsonBody(request, maximumBytes: 1024 * 1024);
+      if (body == null) return writeApiError(request, 400, 'invalid_request');
+      try {
+        final result = await review!.handle(body);
+        return await writeApiJson(request.response, 200, {'data': result});
+      } on ArgumentError catch (e) {
+        return writeApiJson(request.response, 200, {
+          'data': {'problem': e.message.toString()}
+        });
+      } on Object {
+        return writeApiJson(request.response, 200, {
+          'data': {'problem': '审核失败，请核对来源或重新查询。未确认的变更不会写入。'}
+        });
+      }
+    }
     final service = _scraper;
     if (service == null)
       return writeApiError(

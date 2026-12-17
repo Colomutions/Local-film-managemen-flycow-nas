@@ -59,12 +59,8 @@ extension NasScrapeDatabase on NasLibraryDatabase {
     initializeSupplementation();
     _db.execute(
         "UPDATE scrape_tasks SET status='pending',error='服务重启后继续',attempts=MAX(0,attempts-1) WHERE status='running'");
-    if (scrapeSettings['actorAssociationVersion'] != 1) {
-      transaction(() {
-        reconcileScrapeActorMovies();
-        setScrapeSetting('actorAssociationVersion', 1);
-      });
-    }
+    // Historical cast data remains readable. Opening an existing library
+    // must never use it to create new associations.
   }
 
   Map<String, dynamic> get scrapeSettings {
@@ -581,7 +577,12 @@ extension NasScrapeDatabase on NasLibraryDatabase {
     if (current.isEmpty) throw ArgumentError('目标资料已移除');
     final conflicts = <Map<String, dynamic>>[];
     for (final entry in values.entries) {
-      final field = entry.key, value = entry.value;
+      final field = entry.key;
+      final value = switch ((kind, field)) {
+        ('actor', 'measurements') => actorMeasurements(entry.value?.toString()),
+        ('actor', 'body_type') => bodyTypeFromCup(entry.value?.toString()),
+        _ => entry.value,
+      };
       if (value == null || value == '' || value == '[]') continue;
       final previous = current.single[field];
       if (previous == value) continue;

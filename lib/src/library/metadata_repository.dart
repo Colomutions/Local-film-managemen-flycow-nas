@@ -25,6 +25,24 @@ class NasMetadataRepository {
   final NasLibraryTag? Function(String tagId) findTag;
   final void Function(String imageId, String kind) recordGalleryOrigin;
 
+  void syncMovieLinks(String movieId, Set<String> desired,
+      {required bool actor}) {
+    final table = actor ? 'movie_actor_links' : 'movie_tag_links';
+    final column = actor ? 'actor_id' : 'tag_id';
+    final existing = _db
+        .select('SELECT $column FROM $table WHERE movie_id=?', [movieId])
+        .map((r) => r[column] as String)
+        .toSet();
+    for (final id in existing.difference(desired)) {
+      _db.execute(
+          'DELETE FROM $table WHERE movie_id=? AND $column=?', [movieId, id]);
+    }
+    for (final id in desired.difference(existing)) {
+      _db.execute(
+          'INSERT INTO $table(movie_id,$column) VALUES (?,?)', [movieId, id]);
+    }
+  }
+
   NasAiTask? createAiTask({
     required String movieId,
     required String instructions,
@@ -139,7 +157,7 @@ class NasMetadataRepository {
       throw ArgumentError('Unsupported metadata field source.');
     }
     final timestamp = now();
-    _db.execute('BEGIN IMMEDIATE');
+    _db.execute('SAVEPOINT metadata_write');
     try {
       for (final fieldKey in normalized) {
         _db.execute('''
@@ -164,10 +182,11 @@ class NasMetadataRepository {
               [movieId, timestamp]);
         }
       }
-      _db.execute('COMMIT');
+      _db.execute('RELEASE metadata_write');
       return true;
     } catch (_) {
-      _db.execute('ROLLBACK');
+      _db.execute('ROLLBACK TO metadata_write');
+      _db.execute('RELEASE metadata_write');
       rethrow;
     }
   }
@@ -200,7 +219,11 @@ class NasMetadataRepository {
         (actorIds.toSet().length != actorIds.length ||
             actorIds.any((id) {
               final actor = findActor(id);
-              return actor == null || actor.archivedAt != null;
+              return actor == null ||
+                  actor.archivedAt != null &&
+                      _db.select(
+                          'SELECT 1 FROM movie_actor_links WHERE movie_id=? AND actor_id=?',
+                          [input.movieId, id]).isEmpty;
             }))) {
       throw ArgumentError('Invalid MDCNG actors.');
     }
@@ -209,7 +232,11 @@ class NasMetadataRepository {
         (tagIds.toSet().length != tagIds.length ||
             tagIds.any((id) {
               final tag = findTag(id);
-              return tag == null || tag.archivedAt != null;
+              return tag == null ||
+                  tag.archivedAt != null &&
+                      _db.select(
+                          'SELECT 1 FROM movie_tag_links WHERE movie_id=? AND tag_id=?',
+                          [input.movieId, id]).isEmpty;
             }))) {
       throw ArgumentError('Invalid MDCNG tags.');
     }
@@ -224,7 +251,7 @@ class NasMetadataRepository {
       appliedFieldKeys: input.fieldKeys,
       createdAt: timestamp,
     );
-    _db.execute('BEGIN IMMEDIATE');
+    _db.execute('SAVEPOINT metadata_write');
     try {
       final assignments = <String>[];
       final values = <Object?>[];
@@ -257,26 +284,11 @@ class NasMetadataRepository {
       );
 
       if (actorIds != null) {
-        _db.execute('DELETE FROM movie_actor_links WHERE movie_id = ?',
-            [input.movieId]);
-        for (final actorId in actorIds) {
-          _db.execute(
-            'INSERT INTO movie_actor_links(movie_id, actor_id) VALUES (?, ?)',
-            [input.movieId, actorId],
-          );
-        }
+        syncMovieLinks(input.movieId, actorIds.toSet(), actor: true);
       }
       if (tagIds != null) {
-        _db.execute(
-            'DELETE FROM movie_tag_links WHERE movie_id = ?', [input.movieId]);
-        for (final tagId in tagIds) {
-          _db.execute(
-            'INSERT INTO movie_tag_links(movie_id, tag_id) VALUES (?, ?)',
-            [input.movieId, tagId],
-          );
-        }
+        syncMovieLinks(input.movieId, tagIds.toSet(), actor: false);
       }
-
       _db.execute('''
         INSERT INTO mdcng_import_records(
           id, movie_id, episode_id, nfo_file_name, nfo_content_hash,
@@ -318,10 +330,11 @@ class NasMetadataRepository {
           timestamp,
         ]);
       }
-      _db.execute('COMMIT');
+      _db.execute('RELEASE metadata_write');
       return record;
     } catch (_) {
-      _db.execute('ROLLBACK');
+      _db.execute('ROLLBACK TO metadata_write');
+      _db.execute('RELEASE metadata_write');
       rethrow;
     }
   }

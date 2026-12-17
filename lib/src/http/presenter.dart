@@ -3,6 +3,7 @@ import 'dart:async';
 import '../backup_service.dart';
 import '../config.dart';
 import '../library_database.dart';
+import '../library/library_values.dart' show bodyTypeFromCup;
 import '../movie_actor.dart';
 import '../persistent_state.dart';
 
@@ -115,7 +116,7 @@ class NasLibraryPresenter {
       'heightCm': actor.heightCm,
       'weightKg': actor.weightKg,
       'measurements': actor.measurements,
-      'bodyType': actor.bodyType,
+      'bodyType': actor.bodyType ?? bodyTypeFromCup(actor.cup),
       'country': actor.country,
       'birthplace': actor.birthplace,
       'cup': actor.cup,
@@ -236,7 +237,17 @@ class NasLibraryPresenter {
     return {
       ...databaseSummary(movie),
       'organizations': _libraryDatabase.movieCompanies(movie.id),
-      'sourceMetadata': _libraryDatabase.scrapeMovieProfile(movie.id),
+      'sourceMetadata': {
+        ...?_libraryDatabase.scrapeMovieProfile(movie.id),
+        for (final e in _libraryDatabase.reviewMovieDetails(movie.id).entries)
+          if (e.value.isNotEmpty)
+            (const {
+                  'title': 'sourceTitle',
+                  'published': 'uploadDate',
+                  'summary': 'siteDescription'
+                }[e.key] ??
+                e.key): e.value
+      },
       'compositionSources': movie.entryType == 'series'
           ? _libraryDatabase.compositionSourcesForMovie(movie.id)
           : const [],

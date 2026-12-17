@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../library/library_values.dart' show bodyTypeFromCup, actorMeasurements;
 import '../library/mdcng_nfo.dart';
 import '../library_models.dart';
 
@@ -380,6 +381,15 @@ Map<String, Object?>? nasActorInputValues(
         if (value != null && (value is! int || value < 1 || value > 300))
           return null;
         values[databaseKey] = value;
+      case 'bodyType':
+      case 'measurements':
+        if (value != null && value is! String) return null;
+        final raw = nasNullableTrimmed(value as String?);
+        final normalized = entry.key == 'bodyType'
+            ? bodyTypeFromCup(raw)
+            : actorMeasurements(raw);
+        if (raw != null && normalized == null) return null;
+        values[databaseKey] = normalized;
       case 'weightKg':
         if (value != null && (value is! int || value < 1 || value > 500))
           return null;

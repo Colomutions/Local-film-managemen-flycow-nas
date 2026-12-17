@@ -545,9 +545,9 @@ Future<void> main() async {
     final actor = appliedData['actor'] as Map<String, dynamic>;
     _expect(actor['id'] == mergeTargetId,
         'confirmed fields merge into the selected actor');
-    _expect(library.actorsForMovie(movieId).single.id == mergeTargetId &&
-        actor['movieCount'] == 1,
-        'import backfills saved movie credits and returns the updated count');
+    _expect(library.actorsForMovie(movieId).isEmpty &&
+        actor['movieCount'] == 0,
+        'actor import leaves historical movie credits untouched');
     _expect(actor['stageName'] == '凉森玲梦',
         'writes the library Chinese common name as the display name');
     _expect(actor['originalName'] == '涼森れむ',

@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:unorm_dart/unorm_dart.dart' as unicode;
+
 import '../library_models.dart';
+import 'actor_name_variants.dart';
 
 /// Shared value helpers; no database or filesystem access.
 String normalizeCatalogNumber(String value) =>
@@ -121,13 +124,42 @@ List<String> cleanTextList(Iterable<String> values) => values
     .toSet()
     .toList(growable: false);
 
+final _actorSeparators = RegExp(r'[\s\-_.·•・]+');
+
+String? bodyTypeFromCup(String? value) {
+  final match = RegExp(r'^([a-z])\s*(?:罩?杯|cup|カップ)?$', caseSensitive: false)
+      .firstMatch(unicode.nfkc(value ?? '').trim());
+  return match == null ? null : '${match[1]!.toUpperCase()} 罩杯';
+}
+
+// Require all three values in order. A missing waist or a range is ambiguous.
+final _measurementsPattern = RegExp(
+  r'^B?\s*(\d{1,3})\s*[/\-]\s*W?\s*(\d{1,3})\s*[/\-]\s*H?\s*(\d{1,3})$',
+  caseSensitive: false,
+);
+
+String? actorMeasurements(String? value) {
+  final match =
+      _measurementsPattern.firstMatch(unicode.nfkc(value ?? '').trim());
+  if (match == null) return null;
+  final b = int.parse(match[1]!);
+  final w = int.parse(match[2]!);
+  final h = int.parse(match[3]!);
+  return b == 0 || w == 0 || h == 0 ? null : 'B$b / W$w / H$h';
+}
+
+String actorSearchSpelling(String value) =>
+    unicode.nfkc(value).toLowerCase().replaceAll(_actorSeparators, '');
+
 String normalizeActorSearch(String value) =>
-    value.trim().toLowerCase().replaceAll(RegExp(r'[\s\-_.·•]+'), '');
+    foldActorNameVariants(actorSearchSpelling(value));
 
 String actorSearchText(NasActor actor) => normalizeActorSearch([
       actor.stageName,
       actor.originalName,
       actor.translatedName,
+      actor.romanizedName,
+      actor.romanizedName?.trim().split(RegExp(r'\s+')).reversed.join(),
       actor.bodyType,
       ...actor.aliases,
     ].whereType<String>().join(' '));
