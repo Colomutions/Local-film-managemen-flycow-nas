@@ -1,13 +1,23 @@
+import 'dart:async';
 import 'dart:convert';
+import 'actor_ai_provider.dart';
+import 'actor_poster.dart';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'library/library_values.dart'
-    show actorSearchSpelling, normalizeActorSearch, bodyTypeFromCup;
+    show
+        actorSearchSpelling,
+        normalizeActorSearch,
+        bodyTypeFromCup,
+        actorMeasurements;
 import 'artwork_service.dart';
 import 'auth.dart';
 import 'library_database.dart';
 import 'http/validation.dart';
 import 'review_catalog.dart';
+
+part 'actor_ai.dart';
+part 'actor_ai_worker.dart';
 
 typedef ReadNfo = Future<ReviewMap> Function(String movieId, String episodeId);
 
@@ -39,6 +49,11 @@ ReviewMap _local(NasActor a) => compact({
       'romanizedName': a.romanizedName,
       'aliases': a.aliases,
       'birthDate': a.birthDate,
+      'birthMonth': a.birthMonth,
+      'weightKg': a.weightKg,
+      'country': a.country,
+      'debutMonth': a.debutMonth,
+      'photoAssetId': a.photoAssetId,
       'birthplace': a.birthplace,
       'heightCm': a.heightCm,
       'measurements': a.measurements,
@@ -114,6 +129,7 @@ class ReviewService {
   final NasLibraryDatabase db;
   final NasArtworkService art;
   final ReviewCatalog catalog;
+  late final ai = ActorAi(db, art, catalog);
   final ReadNfo readNfo;
   final _records = <String, ({DateTime expiry, String kind, ReviewMap data})>{};
   String _remember(String kind, ReviewMap data) {
@@ -139,6 +155,7 @@ class ReviewService {
   void clear() => _records.clear();
 
   Future<ReviewMap> handle(ReviewMap b) async {
+    if (b['action'] == 'actorAi') return ai.handle(b);
     final id = clean(b['movieId']),
         source = clean(b['source']),
         query = clean(b['query']);
@@ -248,6 +265,9 @@ class ReviewService {
         final bytes = await _picture(preview, clean(b['image']));
         return {'base64': base64Encode(bytes)};
       case 'saveActor':
+        if (b['ai'] == true) {
+          return db.transaction(() => {'job': _queueActor(b, null)});
+        }
         final work = _Files(art);
         try {
           await _preparePhoto(b, work);
@@ -343,6 +363,12 @@ class ReviewService {
     final photo = profiles['javtool']?['photo'] ?? profiles['avpeek']?['photo'];
     final result = <String, dynamic>{
       'fields': fields,
+      'missingFields': [
+        for (final k in _fields)
+          if (fields[k] == null &&
+              !(k == 'birthMonth' && fields['birthDate'] != null))
+            k
+      ],
       'matches': matches,
       'profiles': profiles,
       'sources': sources,
@@ -350,7 +376,7 @@ class ReviewService {
       'current': current,
       'conflicts': [
         for (final e in options.entries)
-          if (e.value.toSet().length > 1) e.key
+          if (e.key != 'measurements' && e.value.toSet().length > 1) e.key
       ]
     };
     return {
@@ -397,6 +423,20 @@ class ReviewService {
         await art.saveManagedAsset(assetId: id, mimeType: mime, bytes: bytes);
     files.photos[b['person']] = (id: id, name: file, mime: mime);
     files.undo.add(() => art.deleteManagedAsset(file));
+  }
+
+  String _queueActor(ReviewMap b, String? movie) {
+    final p = _get(b['person'], 'person');
+    final values = Map<String, dynamic>.from(b['values'] as Map? ?? {});
+    if (b['actorId'] != null ||
+        p['current'] != null ||
+        b['female'] != true ||
+        b['confirmed'] != true ||
+        clean(values['stageName']).isEmpty ||
+        values.keys.any((k) => !(p['fields'] as Map).containsKey(k))) {
+      throw ArgumentError('请核实新建女优身份及艺名');
+    }
+    return ai.create(p, values, b['distinct'] == true, movie);
   }
 
   String _saveActor(ReviewMap b, _Files files, {required bool forMovie}) {
@@ -577,6 +617,7 @@ class ReviewService {
         }
       }
       for (final actor in cast) {
+        if (actor['ai'] == true) continue;
         if (actor['usePhoto'] == true &&
             (actor['actorId'] != null || actor['person'] == null)) {
           throw ArgumentError('影片审核只能为新建演员保存头像');
@@ -588,11 +629,17 @@ class ReviewService {
         throw ArgumentError('NFO 已更新，请重新读取');
       db.transaction(() {
         verify();
+        final completed = <String>[];
         for (final choice in cast) {
           final position = choice['index'];
           if (position is! int || position < 0 || position >= rows.length)
             throw ArgumentError('无效的演员序号');
           final row = rows[position];
+          if (choice['ai'] == true) {
+            final job = _queueActor(choice, id);
+            if (db.actorJob(job)?['status'] == 'applied') completed.add(job);
+            continue;
+          }
           String actor;
           if (choice['person'] != null) {
             actor = _saveActor(choice, work, forMovie: true);
@@ -645,6 +692,9 @@ class ReviewService {
             poster: poster,
             gallery: gallery,
             nfo: nfo);
+        for (final job in completed) {
+          db.linkActorJob(job, db.actorJob(job)!['actor']);
+        }
         if (nfo != null) {
           for (final file in gallery.skip(1)) {
             db.addScrapeGallery(id, file);

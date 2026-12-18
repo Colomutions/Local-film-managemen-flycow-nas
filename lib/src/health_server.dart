@@ -182,6 +182,7 @@ class NasHealthServer {
     }
     final server = await HttpServer.bind(config.bindHost, config.port);
     _server = server;
+    _scrapingApi.review?.ai.start();
     _logger.event('service.ready', fields: {
       'component': 'nas.service',
       'serverIdShort': nasShortId(_state!.serverId),
@@ -262,6 +263,7 @@ class NasHealthServer {
         restoredDirectory: isolated,
         enterMaintenance: () async {
           _maintenance = true;
+          _scrapingApi.review?.ai.stop();
           _scrapingApi.review?.clear();
           await _scraper?.close();
           _diskWork.accepting = false;
@@ -273,6 +275,7 @@ class NasHealthServer {
         },
         leaveMaintenance: () async {
           _maintenance = false;
+          _scrapingApi.review?.ai.start();
           _diskWork.accepting = true;
           _scraper?.start();
         },
@@ -318,6 +321,7 @@ class NasHealthServer {
     _scrapingApi.review?.clear();
     _mdcngMovies.clear();
     await server?.close(force: true);
+    _scrapingApi.review?.ai.stop();
     await _libraryDatabase.close();
     _novelApi = null;
     _novelBackupCoordinator = null;
@@ -508,6 +512,7 @@ class NasHealthServer {
         'mdcngNfo': true,
         'builtinScraping': _scraper?.available ?? false,
         'sourceReview': true,
+        'actorAi': true,
         'mdcngNfoBatch': true,
         'mdcngActors': mdcngActorAvailability.isAvailable,
         'profilePackages': true,

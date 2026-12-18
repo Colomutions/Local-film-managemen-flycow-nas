@@ -560,7 +560,6 @@ class NasMdcngActorsHttpApi {
       'heightCm': profile?.heightCm,
       'measurements': profile?.measurements,
       'debutMonth': profile?.debutMonth,
-      'debutDescription': profile?.debutWork,
       'profileUpdatedAt': profile?.updatedAt,
       'profileCompleteness': profile?.completeness,
       'images': record.images
@@ -594,7 +593,6 @@ class NasMdcngActorsHttpApi {
       'measurements': record.profile?.measurements,
       'country': record.profile?.country,
       'debutMonth': record.profile?.debutMonth,
-      'debutDescription': record.profile?.debutWork,
       'photo': record.photo == null ? null : record.photo!.fileName,
       'backdrop': record.backdrop == null ? null : record.backdrop!.fileName,
     };
@@ -770,6 +768,13 @@ class NasMdcngActorsHttpApi {
       return writeApiError(request, HttpStatus.badRequest, 'invalid_request');
     }
 
+    // Older clients selected debutWork as a description. It is a title,
+    // never a reason to debut, so leave any existing value untouched.
+    fields.remove('debutDescription');
+    overwriteFields.remove('debutDescription');
+    if (fields.isEmpty) {
+      return writeApiError(request, HttpStatus.badRequest, 'invalid_request');
+    }
     final records = await _readMdcngActorRecords(
       request,
       forceRefresh: true,
@@ -1186,7 +1191,6 @@ class NasMdcngActorsHttpApi {
       'measurements': profile?.measurements,
       'country': profile?.country,
       'debutMonth': profile?.debutMonth,
-      'debutDescription': profile?.debutWork,
       'photo': record.photo?.fileName,
       'backdrop': record.backdrop?.fileName,
     };

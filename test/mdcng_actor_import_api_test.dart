@@ -427,7 +427,11 @@ Future<void> main() async {
       'POST',
       '/api/v1/admin/actors',
       token: admin,
-      body: {'stageName': '涼森れむ', 'originalName': '旧原名'},
+      body: {
+        'stageName': '涼森れむ',
+        'originalName': '旧原名',
+        'debutDescription': '历史出道记录'
+      },
     );
     _expect(mergeTarget.statusCode == HttpStatus.created,
         'creates a similar actor for merge preview');
@@ -450,6 +454,8 @@ Future<void> main() async {
         'merge preview identifies the compared actor');
     final mergeDiffs =
         (mergeData['fieldDiffs'] as List<dynamic>).cast<Map<String, dynamic>>();
+    _expect(mergeDiffs.every((d) => d['key'] != 'debutDescription'),
+        'debut work is not offered as the reason for debut');
     _expect(
       mergeDiffs
               .where((diff) => diff['key'] == 'originalName')
@@ -545,6 +551,8 @@ Future<void> main() async {
     final actor = appliedData['actor'] as Map<String, dynamic>;
     _expect(actor['id'] == mergeTargetId,
         'confirmed fields merge into the selected actor');
+    _expect(actor['debutDescription'] == '历史出道记录',
+        'legacy field selection preserves existing debut information');
     _expect(library.actorsForMovie(movieId).isEmpty &&
         actor['movieCount'] == 0,
         'actor import leaves historical movie credits untouched');

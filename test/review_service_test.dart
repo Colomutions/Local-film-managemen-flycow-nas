@@ -84,7 +84,7 @@ Future<void> main() async {
           '<a class="directory-person-card" href="/zh-hans/people/pabc"><h2>测试名</h2></a>';
     } else if (uri.path == '/zh-hans/people/pabc') {
       raw =
-          '<h1>测试名</h1><dt>身高</dt><dd>165 cm</dd><dt>出生年月日</dt><dd>1991-03-05</dd><dt>三围（胸／腰／臀）</dt><dd>93（F）/59/88</dd><dt>所属事务所</dt><dd>测试事务所</dd>';
+          '<h1>测试名</h1><dt>身高</dt><dd>165 cm</dd><dt>出生年月日</dt><dd>1991-03-05</dd><dt>三围（胸／腰／臀）</dt><dd>90（F）/58/89</dd><dt>出道作品</dt><dd>首部影片</dd><dt>所属事务所</dt><dd>测试事务所</dd>';
     } else {
       throw StateError('意料外的请求 $uri');
     }
@@ -132,6 +132,14 @@ Future<void> main() async {
     };
     final person = await send('person', args);
     check(
+        person['missingFields'].contains('debutDescription') &&
+            !person['missingFields'].contains('measurements') &&
+            !person['missingFields'].contains('birthMonth') &&
+            person['fields']['debutDescription'] == null &&
+            !person['conflicts'].contains('measurements') &&
+            person['fields']['measurements'] == 'B93 / W59 / H88',
+        '不将出道作品用作动机，三围不同保留第一组完整值');
+    check(
         person['fields']['heightCm'] == 165 &&
             person['fields']['stageName'] == '中文名',
         '资料合并');
@@ -142,7 +150,10 @@ Future<void> main() async {
     ]) {
       check(
           profile['bodyType'] == 'F 罩杯' &&
-              profile['measurements'] == 'B93 / W59 / H88' &&
+              profile['measurements'] ==
+                  (profile['source'] == 'avpeek'
+                      ? 'B90 / W58 / H89'
+                      : 'B93 / W59 / H88') &&
               !profile.containsKey('cup') &&
               !profile.containsKey('agency') &&
               !profile.containsKey('exclusiveMaker'),

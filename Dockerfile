@@ -14,7 +14,7 @@ RUN dart compile exe bin/mujing_nas.dart -o /tmp/mujing-nas
 FROM node:24-bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libsqlite3-dev ca-certificates ffmpeg unzip poppler-utils util-linux chromium tini \
+    && apt-get install -y --no-install-recommends libsqlite3-dev ca-certificates ffmpeg unzip poppler-utils util-linux chromium tini python3-pil fonts-noto-cjk python3-opencv opencv-data \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupmod --new-name mujing node \
@@ -24,7 +24,10 @@ WORKDIR /app
 
 COPY --from=build --chown=mujing:mujing /tmp/mujing-nas /app/mujing-nas
 COPY --chown=mujing:mujing scraper /app/scraper
-RUN chmod -R a+rX /app/scraper
+COPY poster.py /app/poster.py
+# The NAS build context may supply mode 0600. Compose can override the UID/GID.
+RUN chmod 0644 /app/poster.py \
+    && chmod -R a+rX /app/scraper
 
 ENV MUJING_BIND_HOST=0.0.0.0 \
     MUJING_PORT=48291 \
@@ -38,6 +41,8 @@ ENV MUJING_BIND_HOST=0.0.0.0 \
     XDG_CONFIG_HOME=/tmp/chromium-config
 
 USER mujing
+
+RUN python3 -B -c "import poster"
 
 EXPOSE 48291
 

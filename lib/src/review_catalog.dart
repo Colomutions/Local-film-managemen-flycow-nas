@@ -280,7 +280,7 @@ class ReviewCatalog {
       'measurements': actorMeasurements(dims),
       'bodyType': bodyTypeFromCup(cup?[1]),
       'careerPeriod': _plain(f['活动期间']),
-      'debutDescription': _plain(f['出道作品']),
+      'debutDescription': _plain(f['出道原因'] ?? f['出道动机']),
       'accountUrl': f['链接']
           ?.querySelector('a[href^="https://x.com/"]')
           ?.attributes['href']

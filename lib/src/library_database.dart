@@ -29,6 +29,7 @@ export 'library_models.dart';
 
 part 'library/scrape_database.dart';
 part 'library/review_database.dart';
+part 'library/actor_ai_database.dart';
 part 'library/supplement_database.dart';
 part 'library/source_deletion.dart';
 
@@ -153,6 +154,7 @@ class NasLibraryDatabase {
       _migrate();
       initializeScraping();
       initializeReview();
+      initializeActorAi();
       _initializeRevisions();
     } catch (_) {
       database.dispose();
@@ -175,6 +177,7 @@ class NasLibraryDatabase {
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
     for (final row in tables) {
       final table = row['name'] as String;
+      if (table.startsWith('actor_ai_')) continue;
       if (!RegExp(r'^[a-z_]+$').hasMatch(table)) continue;
       final kind = table.contains('playback')
           ? 'watch'
