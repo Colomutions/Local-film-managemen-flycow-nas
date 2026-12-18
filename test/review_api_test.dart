@@ -44,7 +44,10 @@ Future<void> main() async {
     final viewer = await pair('viewer'), admin = await pair('admin');
     const path = '/api/v1/admin/scraping/review';
     final aiBody = {'action': 'actorAi', 'op': 'settings'};
-    expect(data['capabilities']['actorAi'] == true, '声明 AI 能力');
+    expect(
+        data['capabilities']['actorAi'] == true &&
+            data['capabilities']['companyAi'] == true,
+        '声明 AI 能力');
     expect(
         (await request(base, 'POST', path, body: aiBody, token: viewer)).$1 ==
             403,
@@ -130,6 +133,89 @@ Future<void> main() async {
         applied.$2['data']['current']?['title'] == '样例标题' &&
             library.listActors().isEmpty,
         '只保存选择的字段');
+    final actor = library.createActor(stageName: '测试', gender: 'female');
+    final job = <String, dynamic>{
+      'id': 'test-task',
+      'status': 'partial',
+      'name': '测试',
+      'actor': actor.id,
+      'base': {'stageName': '测试'},
+      'revisions': library.actorVersions(actor.id),
+      'values': {'heightCm': 165, 'country': '日本'},
+      'selected': ['country'],
+      'errors': {'poster': '未取得写真'}
+    };
+    library.saveActorJob(job);
+    final item = {
+      'id': job['id'],
+      'version': job['version'],
+      'actor': actor.id
+    };
+    Future<Map> batch(String op, Map entry) async {
+      final result = await request(base, 'POST', path,
+          body: {
+            ...aiBody,
+            'op': op,
+            'items': [entry]
+          },
+          token: admin);
+      return result.$2['data'] as Map;
+    }
+
+    final read = await batch('batchReview', item);
+    expect(
+        read['jobs'].single['canReview'] == true &&
+            library.findActor(actor.id)!.heightCm == null,
+        'HTTP 批量审核不写入');
+    final submission = {
+      ...item,
+      'selected': ['heightCm']
+    };
+    final result = await batch('batchApply', submission);
+    final again = await batch('batchApply', submission);
+    expect(
+        result['changed'].length == 1 &&
+            again['failures'].single['id'] == job['id'] &&
+            library.findActor(actor.id)!.heightCm == 165 &&
+            library.findActor(actor.id)!.country == null,
+        'HTTP 实际勾选优先且拒绝过期重放');
+    final brand = library.createPublisher(displayName: 'ALPHA');
+    library.updateCompanyFields(brand.id,
+        {'companySummary': '档案资料', 'companyWebsite': 'https://alpha.example/'},
+        series: false);
+    final company = await request(base, 'GET', '/api/v1/publishers/${brand.id}',
+        token: admin);
+    expect(
+        company.$1 == 200 &&
+            company.$2['data']['companySummary'] == '档案资料' &&
+            company.$2['data']['companyWebsite'] == 'https://alpha.example/',
+        '厂商正式详情读取');
+    final forbidden = await request(base, 'POST', path,
+        body: {
+          ...aiBody,
+          'op': 'enqueueCompany',
+          'ids': [brand.id],
+          'posterOnly': true
+        },
+        token: viewer);
+    expect(forbidden.$1 == 403, '厂商队列仅限管理员');
+    final remove = {
+      ...aiBody,
+      'op': 'delete',
+      'id': job['id'],
+      'version': library.actorJob(job['id'])!['version']
+    };
+    expect(
+        (await request(base, 'POST', path, body: remove, token: viewer)).$1 ==
+                403 &&
+            library.actorJob(job['id']) != null,
+        '浏览端不可删除');
+    expect(
+        (await request(base, 'POST', path, body: remove, token: admin)).$1 ==
+                200 &&
+            library.actorJob(job['id']) == null &&
+            library.findActor(actor.id)!.heightCm == 165,
+        '管理员删除保留已经生效的资料');
     stdout.writeln('review_api_test: PASS');
   } finally {
     await server.stop();

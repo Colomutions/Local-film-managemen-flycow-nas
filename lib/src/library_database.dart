@@ -30,6 +30,8 @@ export 'library_models.dart';
 part 'library/scrape_database.dart';
 part 'library/review_database.dart';
 part 'library/actor_ai_database.dart';
+part 'library/company_ai_database.dart';
+part 'library/brand_relations.dart';
 part 'library/supplement_database.dart';
 part 'library/source_deletion.dart';
 
@@ -155,6 +157,7 @@ class NasLibraryDatabase {
       initializeScraping();
       initializeReview();
       initializeActorAi();
+      initializeCompanyAi();
       _initializeRevisions();
     } catch (_) {
       database.dispose();

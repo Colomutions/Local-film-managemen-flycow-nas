@@ -55,10 +55,12 @@ extension ReviewDatabase on NasLibraryDatabase {
 
   // Avoid listPublishers/listSeries: each list item also aggregates movie counts
   // and durations. Saving one movie only needs a unique, active identity.
+  // Original names may come from AI. Only the credited display name can
+  // resolve a company. A label must never be folded into its maker by alias.
   String? reviewCompanyId(String name) {
     final rows = _db.select(
-        'SELECT id FROM publishers WHERE archived_at IS NULL AND (display_name=? COLLATE NOCASE OR original_name=? COLLATE NOCASE) LIMIT 2',
-        [name, name]);
+        'SELECT id FROM publishers WHERE archived_at IS NULL AND trim(display_name)=? COLLATE NOCASE LIMIT 2',
+        [name]);
     return rows.length == 1 ? rows.single['id'] as String : null;
   }
 
@@ -78,8 +80,8 @@ extension ReviewDatabase on NasLibraryDatabase {
                 name
               ])
         : _db.select(
-            'SELECT id,archived_at FROM publishers WHERE trim(display_name)=? COLLATE NOCASE OR trim(original_name)=? COLLATE NOCASE LIMIT 2',
-            [name, name]);
+            'SELECT id,archived_at FROM publishers WHERE trim(display_name)=? COLLATE NOCASE LIMIT 2',
+            [name]);
     if (rows.length > 1) throw ArgumentError('${kind}存在多个同名档案，请先核对或取消勾选');
     if (rows.isNotEmpty) {
       if (rows.single['archived_at'] != null)
@@ -100,6 +102,7 @@ extension ReviewDatabase on NasLibraryDatabase {
       required bool changeActors,
       required bool changeTags,
       bool allowCreate = false,
+      bool createLabels = false,
       String? poster,
       List<String> gallery = const [],
       NasMdcngMetadataApply? nfo}) {
@@ -155,18 +158,20 @@ extension ReviewDatabase on NasLibraryDatabase {
             'UPDATE movies SET publisher_id=? WHERE id=?', [publisherId, id]);
       }
     }
-    if (values.containsKey('maker')) {
-      final company = reviewCompanyId(values['maker']!);
-      // An unmatched source credit is retained as text only. Never replace
-      // an existing company association with an unknown company.
-      if (company != null) {
-        _db.execute(
-            "DELETE FROM movie_company_links WHERE movie_id=? AND role='maker' AND company_id<>?",
-            [id, company]);
-        _db.execute(
-            "INSERT OR IGNORE INTO movie_company_links(movie_id,company_id,role) VALUES(?,?,'maker')",
-            [id, company]);
-      }
+    for (final role in const ['maker', 'label']) {
+      final name = values[role];
+      if (name == null || role == 'label' && !createLabels) continue;
+      // Older clients only confirmed creation of publishers and series.
+      final company = createLabels
+          ? _resolveReviewName(name, allowCreate: true)
+          : reviewCompanyId(name);
+      if (company == null) continue;
+      _db.execute(
+          "DELETE FROM movie_company_links WHERE movie_id=? AND role=? AND company_id<>?",
+          [id, role, company]);
+      _db.execute(
+          "INSERT OR IGNORE INTO movie_company_links(movie_id,company_id,role) VALUES(?,?,?)",
+          [id, company, role]);
     }
     _db.execute('UPDATE movies SET updated_at=? WHERE id=?', [now, id]);
     final manual = fields

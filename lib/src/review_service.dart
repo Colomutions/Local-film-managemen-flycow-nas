@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'actor_ai_provider.dart';
 import 'actor_poster.dart';
+import 'brand_logos.dart';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'library/library_values.dart'
@@ -18,6 +19,7 @@ import 'review_catalog.dart';
 
 part 'actor_ai.dart';
 part 'actor_ai_worker.dart';
+part 'company_ai.dart';
 
 typedef ReadNfo = Future<ReviewMap> Function(String movieId, String episodeId);
 
@@ -124,12 +126,16 @@ class _Index {
 /// of mutation requests. No background work is scheduled on navigation.
 class ReviewService {
   ReviewService(this.db, this.art,
-      {required this.readNfo, ReviewCatalog? catalog})
-      : catalog = catalog ?? ReviewCatalog();
+      {required this.readNfo,
+      ReviewCatalog? catalog,
+      ActorAiProvider? aiProvider})
+      : catalog = catalog ?? ReviewCatalog() {
+    ai = ActorAi(db, art, this.catalog, provider: aiProvider);
+  }
   final NasLibraryDatabase db;
   final NasArtworkService art;
   final ReviewCatalog catalog;
-  late final ai = ActorAi(db, art, catalog);
+  late final ActorAi ai;
   final ReadNfo readNfo;
   final _records = <String, ({DateTime expiry, String kind, ReviewMap data})>{};
   String _remember(String kind, ReviewMap data) {
@@ -203,6 +209,7 @@ class ReviewService {
           if (maker.isNotEmpty && db.reviewCompanyId(maker) == null)
             'makerNotice': '制作商未唯一匹配，仅保存来源名称，保留已有厂商关联。',
           'canCreateProfiles': true,
+          'canCreateLabels': true,
           'publisherFromMaker': fallbackPublisher,
           'fields': {
             ...raw['fields'] as ReviewMap,
@@ -689,9 +696,14 @@ class ReviewService {
             changeActors: changeActors,
             changeTags: changeTags,
             allowCreate: b['createMissingProfiles'] == true,
+            createLabels: b['createLabels'] == true,
             poster: poster,
             gallery: gallery,
             nfo: nfo);
+        if (fields.keys
+            .any(const {'series', 'publisher', 'maker', 'label'}.contains)) {
+          ai._queueMovieCompanies(id, fields, raw);
+        }
         for (final job in completed) {
           db.linkActorJob(job, db.actorJob(job)!['actor']);
         }

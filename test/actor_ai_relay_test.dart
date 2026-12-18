@@ -10,8 +10,10 @@ Future<void> main() async {
   final dir = await Directory.systemTemp.createTemp('mujing-relay-');
   final db = NasLibraryDatabase(dir.path);
   final art = NasArtworkService(dir.path);
+  var score = 0;
   final worker = ActorAi(
       db, art, ReviewCatalog(loader: (_) async => utf8.encode('{"items":[]}')),
+      inspect: (_) async => score,
       compose: (bytes, n, r) async => [255, 216, 255, 1]);
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final base = 'http://127.0.0.1:${server.port}/proxy/v1';
@@ -262,6 +264,7 @@ Future<void> main() async {
             !bodies.last.contains('web_search'),
         '普通试发也使用强度，不用搜索');
     final astra = db.createActor(stageName: '联网样例', photoAssetId: 'original');
+    score = 165;
     final beforeSearch = calls.length;
     await run(astra.id);
     final search = jsonDecode(bodies.last) as Map;

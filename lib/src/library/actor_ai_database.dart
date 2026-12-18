@@ -69,7 +69,7 @@ extension ActorAiDatabase on NasLibraryDatabase {
       };
   void rememberActorPoster(String asset, _Job j) => _db.execute(
       'INSERT INTO actor_ai_posters VALUES(?,?,?,?)',
-      [asset, j['mode'], j['originalAsset'], j['photo']]);
+      [asset, j['posterSource'] ?? j['mode'], j['originalAsset'], j['photo']]);
   _Job? actorPosterSource(String asset) => _db.select(
       'SELECT * FROM actor_ai_posters WHERE asset=?', [asset]).firstOrNull;
 
@@ -83,13 +83,15 @@ extension ActorAiDatabase on NasLibraryDatabase {
       [jsonEncode(data)]);
   _Job? actorJob(String id) {
     final row = _db.select(
-        'SELECT payload FROM actor_ai_jobs WHERE id=?', [id]).firstOrNull;
+        "SELECT payload FROM actor_ai_jobs WHERE id=? AND status<>'deleted'",
+        [id]).firstOrNull;
     return row == null ? null : jsonDecode(row['payload']);
   }
 
   List<_Job> actorJobs({bool active = false, int? limit}) => [
         for (final row in _db.select('''SELECT payload FROM actor_ai_jobs
- ${active ? "WHERE status NOT IN ('cancelled','failed','undone','applied')" : ''}
+ WHERE status<>'deleted'
+ ${active ? "AND status NOT IN ('cancelled','failed','undone','applied')" : ''}
  ORDER BY (status='running') DESC,(status='queued') DESC,
  CASE WHEN status='queued' THEN priority ELSE -rowid END LIMIT ?''',
             [limit ?? -1]))
@@ -104,12 +106,50 @@ extension ActorAiDatabase on NasLibraryDatabase {
   }
 
   void saveActorJob(_Job job, {bool enqueue = false}) {
+    job['updated'] = DateTime.now().toUtc().toIso8601String();
     job['version'] = (job['version'] ?? 0) + 1;
     _db.execute(
         '''INSERT INTO actor_ai_jobs VALUES(?,?,(SELECT coalesce(max(priority),0)+1 FROM actor_ai_jobs),?)
  ON CONFLICT(id) DO UPDATE SET status=excluded.status,payload=excluded.payload,
  priority=CASE WHEN ? THEN excluded.priority ELSE priority END''',
         [job['id'], job['status'], jsonEncode(job), enqueue ? 1 : 0]);
+  }
+
+  // Delete the task without undoing the writes it made. Never remove managed
+  // assets, movie_actor_links or the independent usage ledger here.
+  void deleteActorJob(_Job job) {
+    final id = job['id'];
+    if (job['status'] == 'running') throw ArgumentError('正在处理，请先取消任务');
+    clearActorRender(id);
+    if (job['type'] == 'publisher' &&
+        (job['fillOnly'] == true || job['poster'] != null)) {
+      // Retain only provenance and the automatic lookup fingerprint. Losing
+      // them could rebill a search or use a composed poster as a raw logo.
+      final metadata = <String, dynamic>{
+        for (final k in const [
+          'id',
+          'type',
+          'publisherId',
+          'seriesId',
+          'name',
+          'logoUrl',
+          'logoOriginal',
+          'poster',
+          'fillOnly',
+          'revisions',
+          'afterRevisions',
+          'needsConfig'
+        ])
+          if (job[k] != null) k: job[k],
+        'status': 'deleted',
+      };
+      _db.execute(
+          "UPDATE actor_ai_jobs SET status='deleted',payload=? WHERE id=?",
+          [jsonEncode(metadata), id]);
+    } else {
+      // Only the queue's own movie references cascade from this row.
+      _db.execute('DELETE FROM actor_ai_jobs WHERE id=?', [id]);
+    }
   }
 
   void moveActorJob(String id, int position) {
@@ -120,6 +160,7 @@ extension ActorAiDatabase on NasLibraryDatabase {
         .toList();
     if (!ids.remove(id)) throw ArgumentError('仅等待任务可调整顺序');
     ids.insert(position.clamp(0, ids.length), id);
+    saveActorJob(actorJob(id)!);
     for (final e in ids.asMap().entries) {
       _db.execute('UPDATE actor_ai_jobs SET priority=? WHERE id=?',
           [e.key + 1, e.value]);
@@ -146,20 +187,6 @@ extension ActorAiDatabase on NasLibraryDatabase {
     }
   }
 
-  void undoActorLinks(String job, String actor) {
-    for (final r in _db.select(
-        'SELECT movie FROM actor_ai_movies WHERE job=? AND linked=?',
-        [job, actor])) {
-      _db.execute(
-          'DELETE FROM movie_actor_links WHERE movie_id=? AND actor_id=?',
-          [r['movie'], actor]);
-      _touchCast(r['movie']);
-    }
-  }
-
-  bool actorHasLinks(String actor) => _db.select(
-      'SELECT 1 FROM movie_actor_links WHERE actor_id=? LIMIT 1',
-      [actor]).isNotEmpty;
   void _touchCast(String movie) {
     _db.execute('UPDATE movies SET updated_at=? WHERE id=?',
         [NasLibraryDatabase._now(), movie]);

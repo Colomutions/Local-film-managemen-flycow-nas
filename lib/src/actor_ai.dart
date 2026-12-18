@@ -1,6 +1,6 @@
 part of 'review_service.dart';
 
-const _fields = {
+const _aiFields = {
   'stageName',
   'originalName',
   'translatedName',
@@ -14,12 +14,12 @@ const _fields = {
   'measurements',
   'country',
   'birthplace',
-  'careerPeriod',
   'debutMonth',
   'debutDescription',
   'accountUrl',
-  'officialSiteUrl'
 };
+// Keep old snapshots readable, including fields no longer queried.
+const _fields = {..._aiFields, 'careerPeriod', 'officialSiteUrl'};
 const _extra = {
   'birthplace': 'birthplace',
   'careerPeriod': 'career_period',
@@ -97,7 +97,10 @@ ReviewMap _columns(ReviewMap values) {
 
 class ActorAi {
   ActorAi(this.db, this.art, this.catalog,
-      {ActorAiProvider? provider, this.compose = composePoster})
+      {ActorAiProvider? provider,
+      this.compose = composePoster,
+      this.composeBrand = composeBrandPoster,
+      this.inspect = inspectPortrait})
       : provider = provider ?? ActorAiProvider(),
         settings = ActorAiSettings(db);
   final NasLibraryDatabase db;
@@ -106,6 +109,8 @@ class ActorAi {
   final ActorAiProvider provider;
   final ActorAiSettings settings;
   final PosterComposer compose;
+  final BrandComposer composeBrand;
+  final PortraitInspector inspect;
   int _epoch = 0;
   bool _enabled = false;
   String? _running;
@@ -156,7 +161,8 @@ class ActorAi {
       ]);
   ReviewMap _new(String name, String source, {String? mode, String? style}) {
     mode ??= settings.data['mode'];
-    if (!['creative', 'photo'].contains(mode)) throw ArgumentError('未知海报类型');
+    if (!['creative', 'photo', 'none'].contains(mode))
+      throw ArgumentError('未知海报类型');
     return {
       'id': newUuidV4(),
       'source': source,
@@ -177,12 +183,17 @@ class ActorAi {
     final a = _actor(id), base = _profile(a);
     final poster = b['posterOnly'] == true, full = b['full'] == true;
     final mode = b['mode'] ?? settings.data['mode'];
+    if (poster && mode == 'none') throw ArgumentError('请选择海报制作方式');
     for (final j in active ?? db.actorJobs(active: true)) {
       if (j['actor'] == id &&
           (j['status'] != 'ready' ||
               _same(base, j['base']) &&
                   _same(db.actorVersions(id), j['revisions'])) &&
           j['posterOnly'] == poster &&
+          !(poster &&
+              j['status'] == 'ready' &&
+              j['posterSource'] == 'photo' &&
+              j['portraitVersion'] != 2) &&
           j['full'] == full &&
           mode == j['mode'] &&
           j['requested'] == b['style'] &&
@@ -232,7 +243,8 @@ class ActorAi {
   String create(ReviewMap p, ReviewMap values, bool distinct, String? movie) {
     final sources = Map<String, String>.from(p['sources']);
     if (sources.isEmpty) throw ArgumentError('请选择来源身份');
-    final seed = _validated(values);
+    final seed = _validated(values)
+      ..removeWhere((k, _) => !_aiFields.contains(k));
     if (seed['stageName'] == null) throw ArgumentError('艺名不能为空');
     final hits = _Index(db).matches(p['identity'], sources);
     final excluded = distinct
@@ -328,39 +340,87 @@ class ActorAi {
         db.updateActor(id, _columns({...values, 'photoAssetId': j['poster']}))!;
     db.bindReviewActor(id, Map<String, String>.from(j['sources']));
     db.linkActorJob(j['id'], id);
-    j.addAll(
-        {'actor': id, 'after': _profile(actor), 'savedAt': actor.updatedAt});
+    j.addAll({
+      'actor': id,
+      'after': _profile(actor),
+      'afterRevisions': db.actorVersions(id),
+      'selected': <String>[]
+    });
     _finish(j, 'applied', '已创建并关联');
   }
 
-  void _apply(ReviewMap j) {
-    if (j['auto'] == true || !['ready', 'partial'].contains(j['status']))
-      throw ArgumentError('当前记录不能应用');
-    final id = j['actor'], now = _profile(_actor(id));
-    final revisions = db.actorVersions(id);
-    bool changed(String k) =>
-        !_same(now[k], j['base'][k]) || revisions[k] != j['revisions']?[k];
+  // A preview is read-only. Compare the revisions the user actually saw
+  // inside the write transaction. Older clients must match the saved baseline.
+  bool _stale(ReviewMap j, Map current, Map revisions, String key) {
+    final written = (j['after'] as Map?)?.containsKey(key) == true;
+    final values = written ? j['after'] : j['base'];
+    final baseline = written ? j['afterRevisions'] : j['revisions'];
+    return !_same(current[key], values?[key]) ||
+        baseline != null && (baseline[key] ?? 0) != (revisions[key] ?? 0);
+  }
+
+  Iterable<String> _candidates(ReviewMap j) sync* {
+    for (final k in (j['values'] as Map).keys.cast<String>()) {
+      if (_reviewKey(j, k) && k != 'photoAssetId' && j['values'][k] != null)
+        yield k;
+    }
+    if (j['poster'] != null && !_series(j)) yield 'photoAssetId';
+  }
+
+  bool _canReview(ReviewMap j) =>
+      (j['actor'] != null || _company(j)) &&
+      j['resolved'] != true &&
+      (j['auto'] != true || j['status'] == 'applied') &&
+      ['ready', 'partial', 'applied'].contains(j['status']) &&
+      _candidates(j).isNotEmpty;
+
+  Map<String, int> _reviewVersions(ReviewMap j, Map revisions) => {
+        for (final k in _candidates(j)) k: revisions[k] ?? 0,
+        if (!_company(j) && j['values']['birthDate'] != null)
+          'birthMonth': revisions['birthMonth'] ?? 0,
+      };
+
+  void _apply(ReviewMap j, [ReviewMap request = const {}]) {
+    if (!_canReview(j)) throw ArgumentError('当前记录不能应用');
     final keys = strings(j['selected']).toSet();
+    if (keys.isEmpty || !_candidates(j).toSet().containsAll(keys))
+      throw ArgumentError('请选择有效资料或海报');
+    final id = j['actor'];
+    final now = _company(j) ? _companyProfile(j) : _profile(_actor(id));
+    final revisions = _company(j) ? _versions(j) : db.actorVersions(id);
+    final preview = request['reviewVersions'];
+    if ((j['auto'] == true || j['fillOnly'] == true) &&
+        (preview is! Map || !request.containsKey('selected'))) {
+      throw ArgumentError('请重新打开记录，核对后再手动覆盖');
+    }
+    for (final k in {...keys, if (keys.contains('birthDate')) 'birthMonth'}) {
+      final changed = preview == null
+          ? _stale(j, now, revisions, k) ||
+              (j['after']?[k] != null && j['afterRevisions'] == null)
+          : preview is! Map ||
+              preview[k] is! int ||
+              preview[k] != (revisions[k] ?? 0);
+      if (changed) throw ArgumentError('档案已修改，请重新打开记录核对后再应用');
+    }
+    if (_company(j)) {
+      _writeCompany(j);
+      return;
+    }
     final write = <String, dynamic>{};
-    final before = <String, dynamic>{};
     for (final k in keys) {
       final v = k == 'photoAssetId' ? j['poster'] : j['values'][k];
-      if (v == null || _same(now[k], v)) continue;
-      if (changed(k)) throw ArgumentError('档案已修改，冲突字段 $k，请重新核对');
+      if (v == null) throw ArgumentError('候选内容无效');
       write[k] = v;
-      before[k] = now[k];
     }
-    if (write.isEmpty) throw ArgumentError('没有选中可应用的变更');
     if (write['birthDate'] != null) {
-      if (changed('birthMonth')) throw ArgumentError('出生月份已修改');
       write['birthMonth'] = write['birthDate'].substring(0, 7);
-      before['birthMonth'] = now['birthMonth'];
     } else if (write['birthMonth'] != null &&
         now['birthDate'] != null &&
         !now['birthDate'].startsWith(write['birthMonth'])) {
       throw ArgumentError('出生年月与日期冲突');
     }
-    if (write.keys.any([
+    final changes = {...write}..removeWhere((k, v) => _same(now[k], v));
+    if (changes.keys.any([
       'stageName',
       'originalName',
       'translatedName',
@@ -370,107 +430,289 @@ class ActorAi {
       final index = _Index(db);
       final known = index.matches(now, {}).map((m) => m['actorId']).toSet()
         ..add(id);
-      if (index.matches(write, {}).any((m) => !known.contains(m['actorId'])))
+      if (index.matches(changes, {}).any((m) => !known.contains(m['actorId'])))
         throw ArgumentError('与其他档案重名，请先核实姓名或别名');
     }
-    j['before'] = before;
-    final result = _profile(db.updateActor(id, _columns(write))!);
-    j['after'] = {for (final k in write.keys) k: result[k]};
-    j['afterRevisions'] = db.actorVersions(id);
+    final result = changes.isEmpty
+        ? now
+        : _profile(db.updateActor(id, _columns(changes))!);
+    final latest = db.actorVersions(id);
+    j['afterRevisions'] = {
+      ...?j['afterRevisions'] as Map?,
+      for (final k in write.keys) k: latest[k] ?? 0
+    };
+    j['after'] = {
+      ...?j['after'] as Map?,
+      for (final k in write.keys) k: result[k]
+    };
+    j['selected'] = <String>[];
     _finish(j, 'applied', '已按选择应用');
   }
 
-  void _undo(ReviewMap j) {
-    if (j['status'] != 'applied') throw ArgumentError('仅已生效任务可撤销');
-    final a = _actor(j['actor']), now = _profile(a);
-    if (j['auto'] == true) {
-      db.undoActorLinks(j['id'], a.id);
-      final archive = j['resolved'] != true &&
-          a.updatedAt == j['savedAt'] &&
-          !db.actorHasLinks(a.id) &&
-          _same(now, j['after']) &&
-          a.publisherIds.isEmpty;
-      if (archive) db.archiveActor(a.id);
-      _finish(j, 'undone', archive ? '已撤销关联并归档新档案' : '已撤销本次关联，保留档案');
-      return;
-    }
-    final restore = <String, dynamic>{};
-    final after = j['after'] as Map;
-    final revisions = db.actorVersions(a.id);
-    for (final k in after.keys) {
-      if (_same(now[k], after[k]) && revisions[k] == j['afterRevisions']?[k]) {
-        // Compact snapshots omit empty lists, but the aliases column requires
-        // a list even when undoing the first alias ever added to a profile.
-        final previous = j['before'][k];
-        restore[k] = k == 'aliases' && previous == null ? <String>[] : previous;
-      }
-    }
-    if (after.containsKey('birthDate') &&
-        (!restore.containsKey('birthDate') ||
-            !restore.containsKey('birthMonth'))) {
-      restore.remove('birthDate');
-      restore.remove('birthMonth');
-    }
-    if (restore.isNotEmpty) db.updateActor(a.id, _columns(restore));
-    _finish(j, 'undone',
-        '已恢复 ${restore.length} 项，保留 ${after.length - restore.length} 项后续修改');
-  }
-
   void _draft(ReviewMap j, ReviewMap b) {
-    if (j['auto'] == true || !['ready', 'partial'].contains(j['status']))
-      throw ArgumentError('当前不可编辑');
-    final edited = _validated(b['values'] as Map);
+    if (!_canReview(j)) throw ArgumentError('当前不可编辑');
+    final raw = b['values'] ?? const {};
+    if (raw is! Map) throw ArgumentError('候选资料无效');
+    final edited = _company(j) ? _companyValues(j, raw) : _validated(raw);
     if (edited.keys.any((k) => !j['values'].containsKey(k)))
       throw ArgumentError('候选字段已变化');
-    j['values'] = edited;
-    j['selected'] = strings(b['selected'])
-        .where((k) =>
-            edited.containsKey(k) || k == 'photoAssetId' && j['poster'] != null)
-        .toSet()
-        .toList();
+    final selected = strings(b['selected']).toSet();
+    if (!_candidates(j).toSet().containsAll(selected)) {
+      throw ArgumentError('勾选内容已变化，请刷新后核对');
+    }
+    j['values'].addAll(edited);
+    j['selectionVersions'] = b['reviewVersions'] is Map
+        ? {
+            for (final k in [
+              ...selected,
+              if (selected.contains('birthDate')) 'birthMonth'
+            ])
+              if (b['reviewVersions'][k] is int) k: b['reviewVersions'][k]
+          }
+        : null;
+    j['selected'] = selected.toList();
     db.saveActorJob(j);
   }
 
-  ReviewMap _summary(ReviewMap j) => {
-        for (final k in [
-          'id',
-          'version',
-          'actor',
-          'name',
-          'source',
-          'step',
-          'status',
-          'created',
-          'finished',
-          'mode',
-          'auto',
-          'style',
-          'poster'
-        ])
-          k: j[k],
-        'photo': j['base']['photoAssetId']
-      };
+  ReviewMap _summary(ReviewMap j, {bool listing = false}) {
+    final base = j['base'] as Map, values = j['values'] as Map;
+    final written = j['after'] as Map? ?? const {};
+    final changes = values.keys
+        .where((k) => _reviewKey(j, k) && !_same(values[k], base[k]));
+    return {
+      for (final k in [
+        'id',
+        'version',
+        'actor',
+        'name',
+        'source',
+        'step',
+        'status',
+        'created',
+        'finished',
+        'mode',
+        'posterSource',
+        'auto',
+        'style',
+        'poster',
+        'full',
+        'posterOnly'
+      ])
+        k: j[k],
+      'type': j['type'] ?? 'actor',
+      if (_company(j)) ...{
+        'publisherId': j['publisherId'],
+        'seriesId': j['seriesId'],
+        'publisherName': j['publisherName'],
+        'fillOnly': j['fillOnly'],
+      },
+      'updated': j['updated'] ?? j['finished'] ?? j['created'],
+      'photo': base['photoAssetId'],
+      'romanizedName': base['romanizedName'] ?? values['romanizedName'],
+      'names': {
+        if (_company(j))
+          ...[
+            j['publisherName'],
+            base['companyOriginalName'],
+            base['seriesOriginalName'],
+            base['seriesTranslation'],
+            values['companyOriginalName'],
+            values['seriesOriginalName'],
+            values['seriesTranslation']
+          ].whereType<String>(),
+        for (final profile in [base, values, written])
+          ..._spellings(Map<String, dynamic>.from(profile))
+      }.toList(),
+      'canReview': _canReview(j),
+      'repeatApply': true,
+      if (j['status'] == 'applied')
+        'remaining':
+            _candidates(j).where((k) => !written.containsKey(k)).length,
+      if (listing && j['posterOnly'] == true && _canReview(j))
+        'reviewVersions': _reviewVersions(
+            j, _company(j) ? _versions(j) : db.actorVersions(j['actor'])),
+      'additions': changes.where((k) => base[k] == null).length,
+      'replacements': changes.where((k) => base[k] != null).length,
+      'appliedFields': written.keys
+          .where((k) =>
+              k != 'photoAssetId' &&
+              !(k == 'birthMonth' && written.containsKey('birthDate')))
+          .length,
+      'appliedPoster': written['photoAssetId'] != null,
+      'failedSteps': (j['errors'] as Map).keys.toList(),
+    };
+  }
+
+  ReviewMap _safeCompanyPreview(ReviewMap j) {
+    try {
+      return _companyProfile(j);
+    } on ArgumentError {
+      return {};
+    }
+  }
+
+  ReviewMap _preview(ReviewMap j) {
+    final String? id = j['actor'];
+    final actor = id == null ? null : db.findActor(id);
+    final current = _company(j)
+        ? _safeCompanyPreview(j)
+        : actor == null
+            ? <String, dynamic>{}
+            : _profile(actor);
+    final revisions = _company(j)
+        ? _versions(j)
+        : id == null
+            ? const <String, int>{}
+            : db.actorVersions(id);
+    bool changed(String k) =>
+        _company(j) && _identityChanged(j, current, revisions) ||
+        _stale(j, current, revisions, k);
+    final versions = _reviewVersions(j, revisions);
+    final saved = j['selectionVersions'];
+    bool staleChoice(String key) => saved is Map
+        ? saved[key] != versions[key]
+        : changed(key) || (j['after'] as Map?)?.containsKey(key) == true;
+    return {
+      ..._summary(j),
+      'missingFields':
+          strings(j['missingFields']).where((k) => _reviewKey(j, k)).toList(),
+      for (final k in ['base', 'values', 'after', 'errors']) k: j[k],
+      'selected': [
+        for (final k in strings(j['selected']))
+          if (versions.containsKey(k) &&
+              !staleChoice(k) &&
+              (k != 'birthDate' || !staleChoice('birthMonth')))
+            k
+      ],
+      'current': current,
+      if (_canReview(j)) ...{
+        'reviewVersions': versions,
+        'conflicts': [
+          for (final k in _candidates(j))
+            if (changed(k) || k == 'birthDate' && changed('birthMonth')) k
+        ]
+      }
+    };
+  }
+
   ReviewMap _detail(ReviewMap j) => {
-        ..._summary(j),
-        'missingFields': j['missingFields'] ?? const <String>[],
-        for (final k in [
-          'base',
-          'values',
-          'selected',
-          'errors',
-          'before',
-          'after'
-        ])
-          k: j[k],
-        'current': switch (
-            j['actor'] == null ? null : db.findActor(j['actor'])) {
-          null => <String, dynamic>{},
-          final a => _profile(a)
-        },
+        ..._preview(j),
         'usage': db.actorUsage(j['id']),
         'movies': db.actorJobMovies(j['id']),
         if (j['status'] == 'confirm') 'matches': _hits(j)
       };
+
+  // Never infer a selection from the saved draft for a reviewed submission.
+  // The poster asset, base snapshot and actor always come from this job.
+  void _applyReview(ReviewMap j, ReviewMap item) {
+    if (!_canReview(j)) throw ArgumentError('没有可应用的结果');
+    final keys = item['selected'];
+    if (keys is! List ||
+        keys.isEmpty ||
+        keys.any((k) =>
+            k is! String ||
+            !_reviewKey(j, k) && k != 'photoAssetId' ||
+            (k == 'photoAssetId'
+                ? j['poster'] == null
+                : !j['values'].containsKey(k)))) {
+      throw ArgumentError('勾选内容无效，请重新核对');
+    }
+    if (item.containsKey('edits')) {
+      final edits = item['edits'];
+      if (edits is! Map ||
+          edits.keys.any((k) => !keys.contains(k) || k == 'photoAssetId')) {
+        throw ArgumentError('候选字段无效');
+      }
+      final validated =
+          _company(j) ? _companyValues(j, edits) : _validated(edits);
+      if (validated.length != edits.length) throw ArgumentError('候选值不能为空');
+      j['values'].addAll(validated);
+    }
+    j['selected'] = keys.toSet().toList();
+    _apply(j, item);
+  }
+
+  ReviewMap _batch(ReviewMap b) {
+    final preview = b['op'] == 'batchReview',
+        deleting = b['op'] == 'batchDelete',
+        cancel = b['op'] == 'batch' && b['cancel'] == true;
+    final items = b['items'];
+    if (items is! List ||
+        items.isEmpty ||
+        items.length > 2000 ||
+        items.any((item) =>
+            item is! ReviewMap ||
+            item['id'] is! String ||
+            item['version'] is! int)) {
+      throw ArgumentError('请选择 1 至 2000 条有效任务');
+    }
+    final jobs = <ReviewMap>[], failures = <ReviewMap>[];
+    final changed = <String>[], seen = <String>{};
+    for (final item in items.cast<ReviewMap>()) {
+      final String id = item['id'];
+      var name = '';
+      void process() {
+        final j = db.actorJob(id);
+        if (j == null) throw ArgumentError('记录已不存在');
+        name = j['name'];
+        if (!seen.add(id)) throw ArgumentError('重复的任务');
+        if (j['version'] != item['version'] ||
+            (b['op'] == 'batchApply' || item.containsKey('actor')) &&
+                item['actor'] != j['actor']) {
+          throw ArgumentError('任务版本已变化，请刷新后重新核对');
+        }
+        if (deleting) {
+          db.deleteActorJob(j);
+          return;
+        }
+        if (_company(j) &&
+            !preview &&
+            !cancel &&
+            (b['op'] != 'batchApply' ||
+                item['type'] != 'publisher' ||
+                item['publisherId'] != j['publisherId'] ||
+                item['seriesId'] != j['seriesId'])) {
+          throw ArgumentError('厂商或系列身份不符');
+        }
+        if (preview) {
+          if (!_canReview(j)) throw ArgumentError('没有可应用的结果');
+          if (_company(j)) {
+            _companyProfile(j);
+          } else {
+            _actor(j['actor']);
+          }
+          jobs.add(_preview(j));
+        } else if (cancel) {
+          _cancel(j);
+        } else if (b['op'] == 'batchApply' ||
+            item.containsKey('selected') ||
+            item.containsKey('edits')) {
+          _applyReview(j, item);
+        } else {
+          // Legacy clients send only a reference and expect their saved choices.
+          _apply(j);
+        }
+      }
+
+      try {
+        if (preview) {
+          process();
+        } else {
+          db.transaction(process);
+          changed.add(name);
+        }
+      } on ArgumentError catch (e) {
+        failures.add({'id': id, 'name': name, 'reason': e.message});
+      }
+    }
+    return {
+      if (preview) 'jobs': jobs,
+      'changed': changed,
+      'skipped': [for (final f in failures) f['name']],
+      'failures': failures,
+    };
+  }
+
   void _reserve(
       String call, String job, ActorAiEndpoint endpoint, String prompt) {
     final day = aiDay, reserve = endpoint.reserve(prompt);
@@ -572,7 +814,11 @@ class ActorAi {
     final op = b['op'];
     switch (op) {
       case 'settings':
-        return {...settings.public(), 'styles': posterScenes.keys.toList()};
+        return {
+          ...settings.public(),
+          'companyAi': true,
+          'styles': posterScenes.keys.toList()
+        };
       case 'models':
         return _models(b);
       case 'save':
@@ -585,11 +831,35 @@ class ActorAi {
       case 'list':
         var pos = 0;
         return {
+          'companyAi': true,
+          'batchReview': true,
+          'deleteRecords': true,
           'jobs': [
             for (final j in db.actorJobs())
-              {..._summary(j), if (j['status'] == 'queued') 'position': ++pos}
+              if (!_company(j) || b['includeCompanies'] == true)
+                {
+                  ..._summary(j, listing: true),
+                  if (j['status'] == 'queued') 'position': ++pos
+                }
           ]
         };
+      case 'brandRelation':
+        if (b['link'] is! bool) throw ArgumentError('请选择关联操作');
+        db.setBrandRelation(
+            clean(b['maker']), clean(b['label']), clean(b['relationVersion']),
+            link: b['link']);
+        return {'ok': true};
+      case 'enqueueCompany':
+        final ids = strings(b['ids']).toSet();
+        if (ids.isEmpty || ids.length > 2000) throw ArgumentError('请选择厂商或系列');
+        final active = db.actorJobs(active: true);
+        return db.transaction(() => {
+              'ids': [
+                for (final id in ids)
+                  _queueCompany(id, b,
+                      series: b['series'] == true, active: active),
+              ]
+            });
       case 'enqueue':
         final ids = strings(b['ids']).toSet();
         if (ids.isEmpty || ids.length > 2000)
@@ -602,23 +872,11 @@ class ActorAi {
                   existing(id, b, active: active, bindings: bindings)
               ]
             });
+      case 'batchDelete':
+      case 'batchReview':
+      case 'batchApply':
       case 'batch':
-        final changed = <String>[], skipped = <String>[];
-        for (final item in b['items'] as List) {
-          final j = db.actorJob(clean(item['id']));
-          if (j == null ||
-              j['version'] != item['version'] ||
-              !(b['cancel'] == true
-                  ? ['queued', 'running'].contains(j['status'])
-                  : j['status'] == 'ready')) continue;
-          try {
-            db.transaction(() => b['cancel'] == true ? _cancel(j) : _apply(j));
-            changed.add(j['name']);
-          } on ArgumentError {
-            skipped.add(j['name']);
-          }
-        }
-        return {'changed': changed, 'skipped': skipped};
+        return _batch(b);
     }
     final j = db.actorJob(clean(b['id']));
     if (j == null) throw ArgumentError('记录不存在');
@@ -626,6 +884,8 @@ class ActorAi {
     if (b['version'] != j['version']) throw ArgumentError('记录已变化，请刷新后再试');
     return db.transaction(() {
       switch (op) {
+        case 'delete':
+          db.deleteActorJob(j);
         case 'move':
           db.moveActorJob(j['id'], b['position'] as int);
         case 'cancel':
@@ -633,10 +893,9 @@ class ActorAi {
         case 'draft':
           _draft(j, b);
         case 'apply':
-          if (b.containsKey('values')) _draft(j, b);
-          _apply(j);
-        case 'undo':
-          _undo(j);
+          if (b.containsKey('values') || b.containsKey('selected'))
+            _draft(j, b);
+          _apply(j, b);
         case 'resolve':
           if (j['status'] != 'confirm') throw ArgumentError('状态已变化');
           final hits = _hits(j);
@@ -663,12 +922,27 @@ class ActorAi {
         case 'poster':
           if (!['ready', 'partial', 'failed'].contains(j['status']))
             throw ArgumentError('当前不可重新生成');
+          if (_company(j)) {
+            if (_series(j) || j['fillOnly'] == true || b['mode'] != 'brand')
+              throw ArgumentError('厂商海报模式无效');
+            j['mode'] = 'brand';
+            j.remove('poster');
+            j.remove('posterSource');
+            final prior = j['errors']['text'];
+            _retry(j);
+            if (prior != null) {
+              j['errors']['text'] = prior;
+              db.saveActorJob(j);
+            }
+            break;
+          }
           if (!['photo', 'creative'].contains(b['mode']))
             throw ArgumentError('海报模式无效');
           db.clearActorRender(j['id']);
           j['mode'] = b['mode'];
           j['style'] = b['mode'] == 'creative' ? _style(b['style']) : null;
           j.remove('poster');
+          j.remove('posterSource');
           j.remove('rendered');
           final priorError = j['errors']['text'];
           _retry(j);
@@ -685,6 +959,10 @@ class ActorAi {
 
   void _retry(ReviewMap j) {
     j.remove('call');
+    if (j['poster'] == null) {
+      j.remove('portraitSearch');
+      j.remove('unavailable');
+    }
     j.remove('finished');
     j.addAll(
         {'status': 'queued', 'step': '等待处理', 'errors': <String, dynamic>{}});

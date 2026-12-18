@@ -9,8 +9,10 @@ Future<void> main() async {
   final path = await Directory.systemTemp.createTemp('mujing-local-photo-');
   final db = NasLibraryDatabase(path.path);
   final art = NasArtworkService(path.path);
-  final worker = ActorAi(db, art,
-      ReviewCatalog(loader: (_) => throw StateError('unexpected download')));
+  final worker = ActorAi(
+      db, art, ReviewCatalog(loader: (_) async => utf8.encode('{"items":[]}')),
+      // The PNG is synthetic. Geometry is exercised in poster_test.py.
+      inspect: (_) async => 165);
   try {
     await db.open();
     final image = base64Decode(

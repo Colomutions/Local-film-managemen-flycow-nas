@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:html/parser.dart' as html;
 import 'package:html/dom.dart';
 
+import 'brand_logos.dart';
 import 'library/library_values.dart' show bodyTypeFromCup, actorMeasurements;
 
 typedef ReviewMap = Map<String, dynamic>;
@@ -35,6 +36,10 @@ String _plain(Element? elem) {
   return copy.text.replaceAll(RegExp(r'\s+'), ' ').trim();
 }
 
+class ReviewSourceNotFound extends ArgumentError {
+  ReviewSourceNotFound(String host) : super('$host 未找到资料');
+}
+
 class ReviewCatalog {
   ReviewCatalog({this.loader});
   final Future<Uint8List> Function(Uri)? loader;
@@ -50,9 +55,14 @@ class ReviewCatalog {
     'image.mgstage.com',
     'image-optimizer.osusume.dmm.co.jp'
   };
-  Future<Uint8List> fetch(Uri uri) async {
+  static const _companyHosts = {'whatsav.net', 'whatsavh.cc'};
+  Future<Uint8List> fetch(Uri uri, {bool companyLogo = false}) async {
     if (uri.scheme != 'https' ||
-        !hosts.contains(uri.host) ||
+        (!hosts.contains(uri.host) &&
+            !(companyLogo &&
+                (_companyHosts.contains(uri.host) ||
+                    isOfficialLogoUrl(uri) ||
+                    isOfficialSite(uri)))) ||
         uri.userInfo.isNotEmpty ||
         uri.port != 443) throw ArgumentError('来源地址不受支持');
     final now = DateTime.now();
@@ -101,7 +111,7 @@ class ReviewCatalog {
             DateTime.now().add(Duration(seconds: seconds.clamp(120, 86400)));
         throw ArgumentError('$host 限制访问，已暂停请求');
       }
-      if (response.statusCode == 404) throw ArgumentError('$host 未找到资料');
+      if (response.statusCode == 404) throw ReviewSourceNotFound(host);
       if (response.statusCode != 200)
         throw ArgumentError(
             '$host 暂不可用（' + response.statusCode.toString() + '）');
@@ -155,6 +165,11 @@ class ReviewCatalog {
           for (final name in strings(obj['actresses'])) {'name': name}
         ],
         'tags': strings(obj['genres']),
+        'logos': {
+          for (final role in ['maker', 'label'])
+            role: _logoUrl(Uri.https('javtool.com'),
+                obj['${role}_logo_url'] ?? obj['${role}_logo']),
+        },
         'cover': obj['cover_url']
       };
     }
@@ -195,6 +210,16 @@ class ReviewCatalog {
       'tags': [
         for (final a in f['类别']?.querySelectorAll('a') ?? <Element>[]) _plain(a)
       ],
+      'logos': {
+        'maker':
+            _logoImage(Uri.https('avpeek.com'), f['制作商']?.querySelector('img')),
+        'label':
+            _logoImage(Uri.https('avpeek.com'), f['发行商']?.querySelector('img')),
+      },
+      'companyPages': {
+        'maker': f['制作商']?.querySelector('a[href]')?.attributes['href'],
+        'label': f['发行商']?.querySelector('a[href]')?.attributes['href'],
+      },
       'cover': images.where((x) => x.contains('pl.jpg')).firstOrNull,
       'gallery': images
           .where((x) => RegExp(r'jp-\d+\.jpg').hasMatch(x))
@@ -203,7 +228,147 @@ class ReviewCatalog {
     };
   }
 
-  Future<List<ReviewMap>> search(String source, String query) async {
+  // Only explicit structured ownership from the named organization's
+  // own verified domain counts. A model-supplied URL is never fetched.
+  Future<Set<String>> officialLabels(String maker) async {
+    final site = officialBrandSite(maker);
+    if (site == null) return {};
+    final uri = Uri.parse(site);
+    final page = html.parse(utf8.decode(await fetch(uri, companyLogo: true)));
+    final labels = <String>{};
+    for (final org in _structured(page)) {
+      if (!['Organization', 'Corporation'].contains(org['@type']) ||
+          officialBrandSite(clean(org['name'])) != site) continue;
+      final home = Uri.tryParse(clean(org['url']));
+      if (home == null ||
+          home.scheme != 'https' ||
+          home.host != uri.host ||
+          home.userInfo.isNotEmpty ||
+          home.port != 443) continue;
+      for (final key in const ['brand', 'subOrganization']) {
+        final raw = org[key];
+        for (final entry in (raw is List ? raw : [raw]).whereType<Map>()) {
+          if (!['Brand', 'Organization', 'Corporation']
+              .contains(entry['@type'])) continue;
+          final name = entry['name'];
+          if (name is String && name.trim().isNotEmpty)
+            labels.add(name.trim().toLowerCase());
+        }
+      }
+    }
+    return labels;
+  }
+
+  Iterable<Map> _structured(Document page) sync* {
+    for (final node
+        in page.querySelectorAll('script[type="application/ld+json"]')) {
+      dynamic value;
+      try {
+        value = jsonDecode(node.text);
+      } on FormatException {
+        continue;
+      }
+      if (value is Map && value['@graph'] is List) value = value['@graph'];
+      yield* (value is List ? value : [value]).whereType<Map>();
+    }
+  }
+
+  String? _logoUrl(Uri base, Object? raw) {
+    if (raw is Map) raw = raw['url'] ?? raw['contentUrl'];
+    if (raw is! String || raw.trim().isEmpty) return null;
+    final path = Uri.tryParse(raw.trim());
+    if (path == null) return null;
+    final uri = base.resolveUri(path);
+    if (uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        uri.port != 443 ||
+        !hosts.contains(uri.host) && !_companyHosts.contains(uri.host) ||
+        RegExp(r'(?:placeholder|favicon|spacer|loading|no[-_]?image|/covers?/|pl\.jpg$)',
+                caseSensitive: false)
+            .hasMatch(uri.path)) return null;
+    return uri.toString();
+  }
+
+  String? _logoImage(Uri base, Element? img) {
+    if (img == null) return null;
+    for (final attr in const [
+      'data-src',
+      'data-original',
+      'data-lazy-src',
+      'src'
+    ]) {
+      final url = _logoUrl(base, img.attributes[attr]);
+      if (url != null) return url;
+    }
+    return null;
+  }
+
+  // Follow only a credit link or an existing catalog binding. The page
+  // heading, credit role and structured entity must all identify this label.
+  Future<String?> linkedCompanyLogo(String href, String name,
+      {String? role}) async {
+    final link = Uri.tryParse(href);
+    if (link == null) return null;
+    final uri = Uri.https('avpeek.com').resolveUri(link);
+    final allowed = uri.host == 'avpeek.com'
+        ? RegExp(
+            r'^/zh-hans/(makers?|labels?|publishers?|companies)/[a-zA-Z0-9_-]+/?$')
+        : _companyHosts.contains(uri.host)
+            ? RegExp(r'^/zh/(maker|label|distributor)/[a-zA-Z0-9_-]+/?$')
+            : null;
+    final kind = allowed?.firstMatch(uri.path)?.group(1);
+    if (kind == null ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        role == 'maker' &&
+            (kind.startsWith('label') || kind.startsWith('publisher')) ||
+        role == 'label' && kind.startsWith('maker')) return null;
+    final page = html.parse(utf8.decode(await fetch(uri, companyLogo: true)));
+    final title = page.querySelector('main h1');
+    bool matches(Object? v) =>
+        clean(v).toLowerCase() == name.trim().toLowerCase();
+    if (title == null || !matches(_plain(title))) return null;
+    for (final org in _structured(page)) {
+      if (!['Organization', 'Corporation', 'Brand'].contains(org['@type']) ||
+          !matches(org['name'])) continue;
+      final url = clean(org['url']);
+      if (url.isNotEmpty) {
+        final u = Uri.tryParse(url);
+        if (u == null || uri.resolveUri(u) != uri) continue;
+      }
+      final mark = _logoUrl(uri, org['logo']);
+      if (mark != null) return mark;
+    }
+    var section = title.parent;
+    while (section != null &&
+        section.localName != 'section' &&
+        section.localName != 'main') {
+      section = section.parent;
+    }
+    if (section?.localName != 'section') section = title.parent;
+    return _logoImage(
+        uri,
+        section?.querySelector(
+            'img[data-entity-image],img[data-company-logo],img[itemprop="logo"],img.company-logo,img.maker-logo,img.label-logo'));
+  }
+
+  Stream<String> companyLogos(String source, String code, String name) async* {
+    final work = await movie(source, code);
+    for (final role in const ['maker', 'label']) {
+      if (clean(work['fields'][role]).toLowerCase() !=
+          name.trim().toLowerCase()) continue;
+      final url = work['logos']?[role];
+      if (url is String) yield url;
+      final page = work['companyPages']?[role];
+      if (page is String) {
+        final linked = await linkedCompanyLogo(page, name, role: role);
+        if (linked != null) yield linked;
+      }
+    }
+  }
+
+  Future<List<ReviewMap>> search(String source, String query,
+      {bool portraits = false}) async {
     if (query.isEmpty || query.length > 80) throw ArgumentError('请输入演员姓名');
     if (source == 'javtool') {
       final obj =
@@ -212,7 +377,8 @@ class ReviewCatalog {
       return [
         for (final item
             in (obj['items'] as List).whereType<ReviewMap>().take(15))
-          if (clean(item['id']).isNotEmpty) _javActor(item)
+          if (clean(item['id']).isNotEmpty)
+            _javActor(item, portraits: portraits)
       ];
     }
     if (source != 'avpeek') throw ArgumentError('请选择来源');
@@ -227,12 +393,47 @@ class ReviewCatalog {
             'originalName': _plain(card.querySelector('h2')),
             'romanizedName':
                 _plain(card.querySelector('.directory-person-romaji')),
-            'photo': card.querySelector('img')?.attributes['src']
+            'photo': _portraitUrl(
+                'avpeek.com', card.querySelector('img')?.attributes['src'])
           }
     ];
   }
 
-  ReviewMap _javActor(ReviewMap item) {
+  String? _portraitUrl(String host, Object? value) {
+    if (value is! String || value.trim().isEmpty) return null;
+    final relative = Uri.tryParse(value);
+    if (relative == null) return null;
+    final uri = Uri.https(host).resolveUri(relative);
+    if (uri.scheme != 'https' ||
+        !hosts.contains(uri.host) ||
+        uri.userInfo.isNotEmpty ||
+        uri.port != 443) return null;
+    return uri.toString();
+  }
+
+  // Only inspect pictures attached to the selected person, never work stills,
+  // recommendation cards or arbitrary URLs from the language model.
+  List<ReviewMap> _portraits(String host, Iterable<Object?> entries) {
+    final photos = <String, bool>{};
+    for (final entry in entries.take(24)) {
+      final url = _portraitUrl(host, entry is Map ? entry['url'] : entry);
+      if (url == null) continue;
+      final label = entry is Map ? clean(entry['title']) : '';
+      final preferred = RegExp(
+              '写真|寫真|グラビア|性感|セクシー|水着|ビキニ|泳装|比基尼|gravure|glamour|swimwear|bikini',
+              caseSensitive: false)
+          .hasMatch(label);
+      photos[url] = preferred || photos[url] == true;
+    }
+    return [
+      for (final preferred in [true, false])
+        for (final e in photos.entries)
+          if (e.value == preferred)
+            <String, dynamic>{'url': e.key, 'preferred': preferred},
+    ].take(4).toList();
+  }
+
+  ReviewMap _javActor(ReviewMap item, {required bool portraits}) {
     final m = item['metadata'] as Map? ?? {};
     final size = [m['bust_cm'], m['waist_cm'], m['hip_cm']];
     final photo = clean(item['profile_image_url']);
@@ -251,12 +452,16 @@ class ReviewCatalog {
       'measurements': actorMeasurements(size
           .map((v) => v is num && v.isFinite && v == v.toInt() ? v.toInt() : v)
           .join('/')),
-      if (photo.isNotEmpty)
-        'photo': Uri.https('javtool.com').resolve(photo).toString()
+      'photo': _portraitUrl('javtool.com', photo),
+      if (portraits)
+        'portraits': _portraits('javtool.com', [
+          if (item['portraits'] is List) ...item['portraits'],
+          if (item['profile_image_urls'] is List) ...item['profile_image_urls'],
+        ])
     });
   }
 
-  Future<ReviewMap> person(String id) async {
+  Future<ReviewMap> person(String id, {bool portraits = false}) async {
     if (!RegExp(r'^p[a-z0-9]{3,50}$').hasMatch(id))
       throw ArgumentError('无效演员编号');
     final doc = html.parse(await _read('avpeek.com', '/zh-hans/people/$id'));
@@ -269,6 +474,15 @@ class ReviewCatalog {
     return compact({
       'id': id,
       'source': 'avpeek',
+      if (portraits)
+        'portraits': _portraits('avpeek.com', [
+          for (final img in doc.querySelectorAll(
+              r'.person-portrait img, .person-photo img, .person-gallery img, [itemtype$="/Person"] > img[itemprop="image"]'))
+            {
+              'url': img.attributes['data-src'] ?? img.attributes['src'],
+              'title': img.attributes['alt'] ?? img.attributes['title']
+            },
+        ]),
       'originalName': name,
       'aliases': _plain(f['别名'])
           .split(RegExp(r'[、,，/]'))

@@ -26,7 +26,21 @@ const posterScenes = {
 String posterStyle(String? requested, List<String> recent) {
   final random = Random();
   String pick(List<String> options) => options[random.nextInt(options.length)];
-  final available = posterScenes.keys
+  const featured = [
+    '空姐制服',
+    '旗袍',
+    '晚礼服',
+    '职业西装',
+    '度假装',
+    '女仆服',
+    '机车服',
+    '日式浴衣',
+    '运动服',
+    '赛车服',
+    '睡衣',
+    '婚纱',
+  ];
+  final available = featured
       .where((s) => !recent.take(6).any((v) => v.startsWith('$s，')))
       .toList();
   final outfit = requested ?? pick(available);
@@ -39,21 +53,30 @@ String posterStyle(String? requested, List<String> recent) {
     pick(alternatives),
     pick(['低马尾', '自然长发', '盘发', '卷发']),
     pick(['自信凝视', '浅笑', '微抬下巴']),
-    pick(['微微俯身', '轻触衣领', '侧身回眸', '靠近镜头', '转身撩发']),
-    pick(['低角度', '平视', '略微俯拍']),
+    pick(['坐在高凳边缘，双腿自然交叠，手扶椅面', '正面微微前倾，一手轻触耳饰', '倚在桌沿，一手轻扶腰侧', '正面坐姿，一手轻抚发梢']),
+    '正面平视',
     pick(['柔和侧光', '逆光轮廓', '窗边漫射光']),
     pick(['暖色', '冷色', '中性']),
     pick(['浅景深', '环境清晰']),
-    pick(['近景', '半身', '全身'])
+    '取景至大腿中段'
   ].join('，');
 }
 
 typedef PosterComposer = Future<List<int>> Function(List<int>, String, String);
-Future<List<int>> composePoster(
-    List<int> bytes, String name, String roman) async {
+typedef PortraitInspector = Future<int> Function(List<int>);
+
+Future<int> inspectPortrait(List<int> bytes) async {
+  final result = await _runPoster(bytes, ['--inspect']);
+  return int.parse(ascii.decode(result).trim());
+}
+
+Future<List<int>> composePoster(List<int> bytes, String name, String roman) =>
+    _runPoster(bytes, [name, roman]);
+
+Future<List<int>> _runPoster(List<int> bytes, List<String> arguments) async {
   final process = await Process.start(
       Platform.environment['MUJING_PYTHON'] ?? 'python3',
-      ['poster.py', name, roman]);
+      ['poster.py', ...arguments]);
   final error = process.stderr.drain<void>();
   final output = process.stdout.fold<List<int>>([], (a, b) => a..addAll(b));
   try {
@@ -68,5 +91,36 @@ Future<List<int>> composePoster(
   }
 }
 
-String posterPrompt(String style, String name) =>
-    '为已成年女性艺人 ${jsonEncode(name)} 创作竖幅时尚写真。服装场景及摄影要求为$style。成熟、性感、自信、有动感，服装不透明，完整遮盖胸部、臀部及所有私密部位。仅限成年人。人物居中偏右，脸避开左上角，左侧留白。无文字、无水印。';
+String posterPrompt(String style, String name) {
+  // Queued tasks can still contain the previous pose/shot variations.
+  final look = style
+      .split('，')
+      .where((part) =>
+          !const {'侧身回眸', '转身撩发', '低角度', '略微俯拍', '近景', '全身'}.contains(part))
+      .join('，');
+  final wardrobe = switch (style.split('，').first) {
+    '空姐制服' => '深海军蓝修身短裙制服，金色短颈巾，敞开的短外套，低领心形内搭，薄黑丝袜',
+    '风衣' => '敞穿的轻薄短风衣，内搭亮色低领缎面短裙，不系扣',
+    '女仆服' => '黑白修身短裙，心形领口，白色蕾丝围裙，高腰剪裁，黑色长袜',
+    '日式浴衣' || '和服' => '露出一侧肩线的印花短款浴衣，宽腰带，衣襟交叠固定',
+    '护士制服' => '白色修身短裙，低领翻领和浅色长袜',
+    '芭蕾舞服' => '露肩修身舞衣与短款轻盈裙摆',
+    '旗袍' => '无袖贴身丝绸短旗袍，精巧水滴领和侧开衩',
+    '度假装' => '贴身连体泳装配轻薄敞开的度假罩衫',
+    '运动服' || '赛车服' || '机车服' => '运动短上衣，敞开的短夹克，贴身高腰短裤',
+    '职业西装' || '成年教师职业装' => '短款敞襟西装，缎面低领吊带内搭，修身窄裙',
+    '晚礼服' || '婚纱' => '露肩心形领礼服，立体收腰剪裁和高开衩裙摆',
+    '睡衣' || '居家服' => '低领吊带缎面短睡裙，细致蕾丝滚边',
+    _ => '保留服装的标志性细节，采用修身收腰剪裁，突出锁骨和腿部线条',
+  };
+  return '为已成年女性艺人 ${jsonEncode(name)} 创作 2:3 竖幅时尚写真。服装场景及摄影要求为$look。'
+      '拍成大胆的日系时尚写真杂志封面，服装采用$wardrobe。强调肩颈、自然领口曲线、腰线及大腿线条。避免高领内搭、厚重外套和冬装街拍。'
+      '脸和双肩正对镜头，平视直视镜头，双眼清晰可见。完整保留头顶，脸和上半身占据主体，画面下沿在腰部至大腿中段之间，膝盖和脚在画外。'
+      '参考照只用于辨认面部，重新设计服装、动作和环境。成熟、性感、自信、有动感，服装不透明，领口可以较低，保持乳头、乳晕、臀部和私密部位完全遮盖，不透视、不裸露。仅限成年人。'
+      '人物居中偏右，脸避开左上角，左侧留白。无文字、无水印。';
+}
+
+typedef BrandComposer = Future<List<int>> Function(List<int>, String, String);
+Future<List<int>> composeBrandPoster(
+        List<int> bytes, String name, String original) =>
+    _runPoster(bytes, ['--brand', name, original]);

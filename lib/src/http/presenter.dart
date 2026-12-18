@@ -39,6 +39,9 @@ class NasLibraryPresenter {
       'countryRegion': publisher.countryRegion,
       'foundedDate': publisher.foundedDate,
       'organizationRoles': _libraryDatabase.companyRoles(publisher.id),
+      if (includeTags) ..._libraryDatabase.companyInfo(publisher.id),
+      if (includeTags && publisher.archivedAt == null)
+        'brandRelations': _libraryDatabase.brandRelations(publisher.id),
       'sourceProfiles':
           _libraryDatabase.scrapeProfiles('company', publisher.id),
       'logoAsset': logo == null ? null : managedAssetPayload(logo),

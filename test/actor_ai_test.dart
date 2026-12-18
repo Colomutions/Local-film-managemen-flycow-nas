@@ -15,7 +15,7 @@ final jpeg = Uint8List.fromList([255, 216, 255, 1]);
 class FakeProvider extends ActorAiProvider {
   List<String>? aliases;
   ReviewMap? fields;
-  String? lastPrompt;
+  String? lastPrompt, lastImagePrompt;
   int text = 0, pictures = 0, failures = 0;
   Completer<void>? gate;
   bool invalid = false;
@@ -30,6 +30,7 @@ class FakeProvider extends ActorAiProvider {
         ]
       };
     if (endpoint.image) {
+      lastImagePrompt = prompt;
       pictures++;
       return {
         'usage': {'input_tokens': 150, 'output_tokens': 3040},
@@ -81,7 +82,16 @@ Future<void> main() async {
   final db = NasLibraryDatabase(dir.path);
   final art = NasArtworkService(dir.path);
   final provider = FakeProvider();
+  var offline = false;
+  var portraitRequests = 0;
   final catalog = ReviewCatalog(loader: (uri) async {
+    if (offline) throw ArgumentError('模拟限流');
+    if (uri.path == '/ordinary.jpg') return Uint8List.fromList([...jpeg, 1]);
+    if (uri.path == '/portrait.jpg') {
+      portraitRequests++;
+      return Uint8List.fromList([...jpeg, 2]);
+    }
+    if (uri.path == '/zh-hans/people') return utf8.encode('<body></body>');
     if (uri.path.endsWith('.jpg')) return jpeg;
     return utf8.encode(jsonEncode(uri.path.contains('actors')
         ? {
@@ -89,7 +99,17 @@ Future<void> main() async {
               {
                 'id': 'one',
                 'original_name': '新女优',
-                'metadata': {'bust_cm': 89, 'waist_cm': 61, 'hip_cm': 90},
+                'metadata': {
+                  'bust_cm': 89,
+                  'waist_cm': 61,
+                  'hip_cm': 90,
+                  'official_website': 'https://example.org',
+                  'birth_date': '1991-01-02'
+                },
+                'portraits': [
+                  {'url': '/ordinary.jpg', 'title': '头像'},
+                  {'url': '/portrait.jpg', 'title': '性感写真'}
+                ],
                 'profile_image_url': '/photo.jpg'
               }
             ]
@@ -101,11 +121,16 @@ Future<void> main() async {
           }));
   });
   var compositionFails = false;
-  final worker = ActorAi(db, art, catalog, provider: provider,
+  var localScore = 0, ordinaryScore = 90, taggedScore = 75;
+  final worker = ActorAi(db, art, catalog,
+      provider: provider,
+      inspect: (bytes) async => bytes.length == 5
+          ? (bytes.last == 2 ? taggedScore : ordinaryScore)
+          : localScore,
       compose: (bytes, n, r) async {
-    if (compositionFails) throw ArgumentError('排版失败');
-    return jpeg;
-  });
+        if (compositionFails) throw ArgumentError('排版失败');
+        return jpeg;
+      });
   final service =
       ReviewService(db, art, catalog: catalog, readNfo: (_, __) async => {});
   Future<ReviewMap> send(String op, [ReviewMap body = const {}]) =>
@@ -153,6 +178,10 @@ Future<void> main() async {
         missing.contains('debutDescription') &&
             !missing.contains('birthMonth') &&
             !missing.contains('country') &&
+            !missing.contains('officialSiteUrl') &&
+            !missing.contains('careerPeriod') &&
+            !provider.lastPrompt!.contains('officialSiteUrl') &&
+            !provider.lastPrompt!.contains('careerPeriod') &&
             !missing.contains('measurements') &&
             provider.lastPrompt!.contains('出道原因') &&
             provider.lastPrompt!.contains('AV 专业资料库'),
@@ -184,16 +213,38 @@ Future<void> main() async {
             db.findActor(a.id)!.photoAssetId == null,
         '批量尊重选择');
     db.updateActor(a.id, {'body_type': 'F'});
-    check(db.actorJob(first)!['before']['aliases'] == null, '旧快照中空别名记为 null');
-    await command(first, 'undo');
+    await rejects(() => command(first, 'undo'));
+    final left = await command(first, 'detail');
+    check(
+        left['canReview'] == true &&
+            left['selected'].isEmpty &&
+            left['conflicts'].contains('heightCm') &&
+            left['conflicts'].contains('bodyType'),
+        '旧基线与上次应用后再次被修改的资料提示核对');
+    await rejects(() => command(first, 'apply', {
+          'selected': ['heightCm']
+        }));
+    await rejects(() => command(first, 'apply', {
+          'selected': ['bodyType']
+        }));
+    await command(first, 'apply', {
+      'selected': ['measurements']
+    });
     check(
         db.findActor(a.id)!.bodyType == 'F 罩杯' &&
-            db.findActor(a.id)!.aliases.isEmpty &&
-            db.findActor(a.id)!.birthDate == null,
-        '撤销恢复原空别名，并保护后续编辑');
+            db.findActor(a.id)!.aliases.single == '新增别名' &&
+            db.findActor(a.id)!.measurements == 'B91 / W56 / H88' &&
+            db.actorJob(first)!['after'].containsKey('birthDate') &&
+            provider.text == 1,
+        '同条二次应用不重查、不重写旧项，保留人工编辑');
     final posters = worker.existing(a.id, {'posterOnly': true, 'style': '和服'});
     final result = await wait(posters, 'ready');
     check(provider.text == 1 && result['style'].startsWith('和服，'), '仅海报');
+    check(
+        result['posterSource'] == 'creative' &&
+            provider.lastImagePrompt!.contains('正对镜头') &&
+            provider.lastImagePrompt!.contains('大腿中段'),
+        '找不到写真才按正面半身构图创作');
     await command(posters, 'apply');
     check(db.findActor(a.id)!.photoAssetId == result['poster'], '仅替换海报');
     final applied = await send('detail', {'id': posters});
@@ -214,16 +265,55 @@ Future<void> main() async {
             (await send('enqueue', repeat))['ids'].single == next,
         '再次制作只生成一份海报候选，保留生效记录');
     check(db.actorJob(next)!['selected'].isEmpty, '已有海报默认保留');
-    await command(next, 'apply', {
-      'values': <String, dynamic>{},
-      'selected': ['photoAssetId']
+    ReviewMap ref(String id) {
+      final j = db.actorJob(id)!;
+      return {'id': id, 'actor': j['actor'], 'version': j['version']};
+    }
+
+    final onlyPoster = ref(next);
+    final batchPreview = await send('batchReview', {
+      'items': [onlyPoster]
     });
-    await command(next, 'undo');
-    check(db.findActor(a.id)!.photoAssetId == result['poster'], '恢复原海报');
+    check(
+        batchPreview['jobs'].single['selected'].isEmpty &&
+            batchPreview['jobs'].single['current']['photoAssetId'] ==
+                result['poster'] &&
+            ref(next)['version'] == onlyPoster['version'],
+        '仅海报可审核且预览不写入');
+    final submitted = await send('batchApply', {
+      'items': [
+        {
+          ...onlyPoster,
+          'selected': ['photoAssetId']
+        }
+      ]
+    });
+    check(
+        submitted['changed'].length == 1 &&
+            db.findActor(a.id)!.photoAssetId == db.actorJob(next)!['poster'],
+        '审核独立替换海报');
+    check((await command(next, 'detail'))['canReview'] == true, '海报已生效仍能勾选');
+    final posterRow =
+        (await send('list'))['jobs'].singleWhere((j) => j['id'] == posters);
+    final reapplied = await send('batchApply', {
+      'items': [
+        {
+          ...ref(posters),
+          'reviewVersions': posterRow['reviewVersions'],
+          'selected': ['photoAssetId']
+        }
+      ]
+    });
+    check(
+        reapplied['changed'].length == 1 &&
+            db.findActor(a.id)!.photoAssetId == result['poster'],
+        '列表可重新覆盖旧海报');
     provider.gate = Completer<void>();
     await command(second, 'retry');
     await wait(second, 'running');
     await Future<void>.delayed(const Duration(milliseconds: 20));
+    await rejects(() => command(second, 'delete'));
+    check(db.actorJob(second)!['status'] == 'running', '删除不能意外中断执行中任务');
     await command(second, 'cancel');
     provider.gate!.complete();
     await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -316,13 +406,24 @@ Future<void> main() async {
             db.actorJobMovies(shared).length == 2,
         '复用身份');
     provider.invalid = true;
+    final beforeAuto = provider.pictures;
     worker.start();
     await wait(shared, 'partial');
     check(
         db.listActors().length == 2 &&
             db.findMovie(movies.first.id)!.title == '新片名',
         '部分失败不占位且保留影片');
+    check(
+        db.actorJob(shared)!['posterSource'] == 'photo' &&
+            provider.pictures == beforeAuto &&
+            portraitRequests == 1,
+        '自动建档优先使用同一身份写真');
     provider.invalid = false;
+    provider.fields = {
+      'heightCm': 164,
+      'bodyType': 'd',
+      'measurements': '91-56-88'
+    };
     final spent = provider.pictures;
     await command(shared, 'retry');
     final created = await wait(shared, 'applied');
@@ -332,6 +433,15 @@ Future<void> main() async {
             movies.every(
                 (m) => db.actorsForMovie(m.id).single.id == created['actor']),
         '单次建档并关联两片');
+    final autoView = await command(shared, 'detail');
+    check(autoView['canReview'] == true && autoView['selected'].isEmpty,
+        '自动建档保留可用候选，重开后空选');
+    await command(shared, 'apply', {
+      'selected': ['heightCm', 'photoAssetId'],
+      'reviewVersions': autoView['reviewVersions']
+    });
+    check(db.listActors().length == 3 && provider.pictures == spent,
+        '自动建档手动重复应用，无新建或生图请求');
     final duplicate = await service.handle({'action': 'saveActor', ...choice});
     check(duplicate['job'] == shared && db.listActors().length == 3, '跨端重复请求');
     final full = (await send('enqueue', {
@@ -340,7 +450,12 @@ Future<void> main() async {
       'posterOnly': false
     }))['ids']
         .single as String;
+    provider.fields = null;
     final preview = await wait(full, 'ready');
+    check(
+        !provider.lastPrompt!.contains('officialSiteUrl') &&
+            !preview['values'].containsKey('officialSiteUrl'),
+        '核实资料不再查询官网');
     check(
         preview['values']['measurements'] == 'B89 / W61 / H90' &&
             db.findActor(created['actor'])!.measurements == 'B89 / W61 / H90',
@@ -354,11 +469,12 @@ Future<void> main() async {
                 (m) => db.actorsForMovie(m.id).single.id == created['actor']),
         '自动建档后重查已有档案，保留关联并等待预览');
     db.updateActor(created['actor'], {'country': '保留'});
-    await command(shared, 'undo');
+    await command(shared, 'delete');
     check(
         db.findActor(created['actor'])!.archivedAt == null &&
-            db.actorsForMovie(movies.first.id).isEmpty,
-        '新档案撤销保护修改');
+            movies.every(
+                (m) => db.actorsForMovie(m.id).single.id == created['actor']),
+        '移除自动记录保留档案及影片关联');
     final conflict = await service.handle({'action': 'saveActor', ...choice});
     await wait(conflict['job'], 'confirm');
     await rejects(() => command(conflict['job'], 'resolve'));
@@ -402,14 +518,22 @@ Future<void> main() async {
     db.updateActor(b.id, {
       'aliases_json': jsonEncode(['人工别名'])
     });
-    await command(again, 'undo');
-    final reverted = db.findActor(b.id)!;
+    await rejects(() => command(again, 'apply', {
+          'selected': ['aliases']
+        }));
     check(
-        reverted.country == null &&
-            reverted.heightCm == 164 &&
-            reverted.aliases.single == '人工别名' &&
-            db.actorJob(second)!['status'] == 'applied',
-        '二次撤销只恢复本轮变更，保留新别名和原记录');
+        db.findActor(b.id)!.aliases.single == '人工别名' &&
+            db.findActor(b.id)!.country == '日本',
+        '旧客户端无最新预览不能直接覆盖人工修改');
+    final aliasView = await command(again, 'detail');
+    await command(again, 'apply', {
+      'selected': ['aliases'],
+      'reviewVersions': aliasView['reviewVersions']
+    });
+    check(
+        db.findActor(b.id)!.aliases.single == '第二轮别名' &&
+            provider.text == beforeRepeat + 1,
+        '重新查看后能覆盖同一字段，不重查');
     await send('save', {'deepseek': null});
     check((await send('settings'))['deepseek'] == '', '删除密钥');
     final legacy = db.createActor(
@@ -441,7 +565,76 @@ Future<void> main() async {
     await wait(capped, 'ready');
     check(db.actorUsage(capped).every((e) => e['model'].startsWith('gpt-')),
         '只配置 OpenAI');
+    final imagesBefore = provider.pictures;
+    final textOnly = worker.existing(cold.id, {'mode': 'none', 'full': true});
+    final textReady = await wait(textOnly, 'ready');
+    check(textReady['poster'] == null && imagesBefore == provider.pictures,
+        '仅查资料不制作海报');
+    final named = db.createActor(stageName: '新女优', birthDate: '1991-01-02');
+    final otherName = db.createActor(stageName: '新女优', birthDate: '1993-06-14');
+    final beforePortraits = provider.pictures;
+    final otherPoster = await wait(
+        worker.existing(otherName.id, {'mode': 'creative', 'posterOnly': true}),
+        'ready');
+    check(
+        otherPoster['posterSource'] == 'creative' &&
+            provider.pictures == beforePortraits + 1,
+        '仅同名且生日不同不能复用别人的写真');
+    final delayed = db.createActor(stageName: '限流');
+    offline = true;
+    final blocked =
+        worker.existing(delayed.id, {'mode': 'creative', 'posterOnly': true});
+    await wait(blocked, 'failed');
+    check(provider.pictures == beforePortraits + 1, '来源暂时不可用不能自动计费生图');
+    offline = false;
+    final closeActor = db.createActor(stageName: '只有大头照');
+    final photoOnly =
+        worker.existing(closeActor.id, {'mode': 'photo', 'posterOnly': true});
+    db.saveActorJob(
+        db.actorJob(photoOnly)!..['photo'] = 'https://javtool.com/close.jpg');
+    final generated = await wait(photoOnly, 'ready');
+    check(
+        generated['posterSource'] == 'creative' &&
+            generated['style'] != null &&
+            provider.pictures == beforePortraits + 2,
+        '真实写真仅大头照时改用 AI');
+    ordinaryScore = 125;
+    taggedScore = 95;
+    final half = await wait(
+        worker.existing(named.id, {'mode': 'photo', 'posterOnly': true}),
+        'ready');
+    check(
+        half['photo'].endsWith('/ordinary.jpg') &&
+            provider.pictures == beforePortraits + 2,
+        '半身优先于有写真标签的全身照');
+    await command(half['id'], 'delete');
+    ordinaryScore = 0;
+    final wide = await wait(
+        worker.existing(named.id, {'mode': 'photo', 'posterOnly': true}),
+        'ready');
+    check(
+        wide['photo'].endsWith('/portrait.jpg') &&
+            provider.pictures == beforePortraits + 2,
+        '全身优先于大头照和生图');
+    await command(wide['id'], 'delete');
+    ordinaryScore = 90;
+    taggedScore = 75;
     await send('save', {'openai': null, 'mode': 'photo'});
+    final portraitJob =
+        worker.existing(named.id, {'mode': 'creative', 'posterOnly': true});
+    final found = await wait(portraitJob, 'ready');
+    check(
+        found['values'].isEmpty &&
+            found['posterSource'] == 'photo' &&
+            db.actorPosterSource(found['poster'])!['mode'] == 'photo' &&
+            (await command(portraitJob, 'detail'))['posterSource'] == 'photo' &&
+            found['photo'].endsWith('/portrait.jpg') &&
+            provider.pictures == beforePortraits + 2 &&
+            db.actorUsage(portraitJob).isEmpty,
+        '单做海报先找写真，无需密钥，不查个人字段');
+    await command(portraitJob, 'poster', {'mode': 'creative', 'style': '和服'});
+    check((await wait(portraitJob, 'ready'))['posterSource'] == 'photo',
+        '指定创作风格重做也优先真人写真');
     final filename = await art.saveManagedAsset(
         assetId: 'test-photo', mimeType: 'image/jpeg', bytes: jpeg);
     db.addManagedAsset(
@@ -449,6 +642,7 @@ Future<void> main() async {
         purpose: 'actor_photo',
         fileName: filename,
         mimeType: 'image/jpeg');
+    localScore = 158;
     final noKey = db.createActor(stageName: '无密钥', photoAssetId: 'test-photo');
     final local = worker.existing(noKey.id, {'posterOnly': true});
     final localJob = await wait(local, 'ready');
@@ -461,11 +655,230 @@ Future<void> main() async {
       'values': {},
       'selected': ['photoAssetId']
     });
-    await command(local, 'undo');
-    check(db.findActor(noKey.id)!.photoAssetId == 'test-photo', '恢复真实原图');
+    check(db.findActor(noKey.id)!.photoAssetId == localJob['poster'], '替换真实原图');
+    for (var i = 0; i < 60; i++) {
+      final generated = posterStyle(null, []);
+      check(
+          generated.contains('正面平视') &&
+              !generated.startsWith('风衣') &&
+              !RegExp('全身|转身|侧身').hasMatch(generated) &&
+              (generated.endsWith('半身') || generated.endsWith('大腿中段')),
+          '正面半身');
+    }
+    check(!RegExp('全身|转身|侧身').hasMatch(posterPrompt('和服，侧身回眸，全身', '测试')),
+        '兼容旧任务的构图');
+    final uniform = posterPrompt(posterStyle('空姐制服', []), '示例');
+    check(
+        ['金色短颈巾', '低领', '薄黑丝袜', '直视镜头', '大腿中段', '不裸露', '仅限成年人']
+            .every(uniform.contains),
+        '成年写真服装与构图');
     final style = posterStyle('晚礼服', []);
     check(posterStyle('晚礼服', [style]).split('，')[1] != style.split('，')[1],
         '搭配变化');
+    worker.stop();
+    final c = db.createActor(stageName: '丙', gender: 'female');
+    final d = db.createActor(stageName: '丁', gender: 'female');
+    final e = db.createActor(stageName: '戊', gender: 'female');
+    final reviewed = [
+      for (final actor in [c, d, e]) worker.existing(actor.id, {})
+    ];
+    for (final id in reviewed) {
+      db.saveActorJob(db.actorJob(id)!
+        ..addAll({
+          'status': id == reviewed.last ? 'ready' : 'partial',
+          'values': {'heightCm': 166, 'country': '日本'},
+          'selected': ['country'],
+          'errors': {'poster': '排版失败'}
+        }));
+    }
+    final refs = reviewed.map(ref).toList();
+    final rows = (await send('batchReview', {'items': refs}))['jobs'];
+    check(rows.length == 3 && rows.first['selected'].single == 'country',
+        '部分失败有资料也可审核');
+    final invalid = await send('batchApply', {
+      'items': [
+        refs.first,
+        {...refs[1], 'selected': []},
+        {
+          ...refs.last,
+          'selected': ['photoAssetId']
+        }
+      ]
+    });
+    check(invalid['changed'].isEmpty && invalid['failures'].length == 3,
+        '无效或缺少勾选时不能回退到旧草稿');
+    db.updateActor(d.id, {'height_cm': 170});
+    db.updateActor(d.id, {'height_cm': null});
+    await command(reviewed.last, 'draft',
+        {'values': rows.last['values'], 'selected': []});
+    final mixed = await send('batchApply', {
+      'items': [
+        {
+          ...refs.first,
+          'selected': ['heightCm'],
+          'edits': {'heightCm': '165'}
+        },
+        {
+          ...refs[1],
+          'selected': ['country', 'heightCm']
+        },
+        {
+          ...refs.last,
+          'selected': ['country']
+        },
+        {
+          ...onlyPoster,
+          'selected': ['photoAssetId']
+        }
+      ]
+    });
+    check(
+        mixed['changed'].single == '丙' &&
+            mixed['failures'].length == 3 &&
+            db.findActor(c.id)!.heightCm == 165 &&
+            db.findActor(c.id)!.country == null &&
+            db.findActor(d.id)!.country == null &&
+            db.findActor(e.id)!.country == null &&
+            db.actorJob(reviewed[1])!['selected'].single == 'country' &&
+            db.actorJob(reviewed.last)!['selected'].isEmpty &&
+            (await command(reviewed[1], 'detail'))['conflicts']
+                .contains('heightCm'),
+        '逐人应用，字段改回原值、任务版本冲突时整条跳过，保留原草稿');
+    final lateReview = await send('batchReview', {
+      'items': [ref(reviewed.first)]
+    });
+    check(
+        lateReview['jobs'].single['remaining'] == 1 &&
+            lateReview['jobs'].single['after']['heightCm'] == 165,
+        '已生效的记录可继续批量审核');
+    final extra = await send('batchApply', {
+      'items': [
+        {
+          ...ref(reviewed.first),
+          'selected': ['country']
+        }
+      ]
+    });
+    final complete = await command(reviewed.first, 'detail');
+    check(
+        extra['changed'].length == 1 &&
+            complete['canReview'] == true &&
+            complete['appliedFields'] == 2 &&
+            db.findActor(c.id)!.heightCm == 165 &&
+            db.findActor(c.id)!.country == '日本',
+        '跨轮应用剩余候选，累计字段');
+    final chosen = {
+      'selected': ['heightCm', 'country'],
+      'reviewVersions': complete['reviewVersions']
+    };
+    await command(reviewed.first, 'apply', chosen);
+    final saved = await command(reviewed.first, 'detail');
+    check(
+        saved['canReview'] &&
+            saved['conflicts'].isEmpty &&
+            saved['selected'].isEmpty,
+        '相同值全选可重复应用');
+    final beforeEdit = await send('batchReview', {
+      'items': [ref(reviewed.first)]
+    });
+    final old = beforeEdit['jobs'].single;
+    db.updateActor(c.id, {'height_cm': 173});
+    db.updateActor(c.id, {'height_cm': 165});
+    Future<ReviewMap> reapply(Map view) => send('batchApply', {
+          'items': [
+            {
+              ...ref(reviewed.first),
+              ...chosen,
+              'reviewVersions': view['reviewVersions'],
+              'edits': {'heightCm': '168', 'country': '中国'}
+            }
+          ]
+        });
+    check(
+        (await reapply(old))['failures'].length == 1 &&
+            db.findActor(c.id)!.country == '日本',
+        '预览后修改再改回，整条跳过');
+    final fresh = await command(reviewed.first, 'detail');
+    check(
+        (await reapply(fresh))['changed'].length == 1 &&
+            db.findActor(c.id)!.heightCm == 168 &&
+            db.findActor(c.id)!.country == '中国',
+        '批量可重新编辑、覆盖所有已生效项');
+    final stopped = await send('batch', {
+      'cancel': true,
+      'items': [ref(reviewed.last)]
+    });
+    check(stopped['changed'].isEmpty, '不能取消已完成结果');
+    final legacyBatch = await send('batch', {
+      'items': [
+        {
+          ...ref(reviewed[1]),
+          'selected': ['country']
+        },
+        {
+          ...ref(reviewed.last),
+          'selected': ['heightCm']
+        }
+      ]
+    });
+    check(
+        legacyBatch['changed'].length == 2 &&
+            db.findActor(d.id)!.country == '日本' &&
+            db.findActor(e.id)!.heightCm == 166,
+        '原批量接口也支持逐条勾选和部分结果');
+    check((await send('list'))['deleteRecords'] == true, '列表声明删除能力');
+    final pending = worker.existing(c.id, {'posterOnly': true});
+    db.storeActorRender(pending, [2, 3, 4]);
+    final removeApplied = ref(reviewed[1]);
+    await rejects(() => send('delete', {...removeApplied, 'version': 0}));
+    final del = await send('batchDelete', {
+      'items': [
+        ref(pending),
+        removeApplied,
+        removeApplied,
+        {...ref(reviewed.last), 'version': 0}
+      ]
+    });
+    check(
+        del['changed'].length == 2 &&
+            del['failures'].length == 2 &&
+            db.actorJob(pending) == null &&
+            db.actorRender(pending) == null &&
+            db.actorJob(reviewed[1]) == null &&
+            db.actorJob(reviewed.last) != null &&
+            db.findActor(d.id)!.country == '日本',
+        '按版本删除且保留正式资料');
+    await rejects(() => send('detail', removeApplied));
+    final stalePoster = ref(portraitJob);
+    final originalPhoto = db.findActor(named.id)!.photoAssetId;
+    await send('delete', stalePoster);
+    final replay = await send('batchApply', {
+      'items': [
+        {
+          ...stalePoster,
+          'selected': ['photoAssetId']
+        }
+      ]
+    });
+    check(
+        replay['failures'].length == 1 &&
+            db.findActor(named.id)!.photoAssetId == originalPhoto &&
+            worker.existing(
+                    named.id, {'mode': 'creative', 'posterOnly': true}) !=
+                portraitJob,
+        '已删除候选不能应用或复用');
+    final preserved = db.findActor(a.id)!.photoAssetId;
+    final usage = db.actorUsage(posters);
+    await command(posters, 'delete');
+    await db.close();
+    await db.open();
+    check(
+        db.actorJob(posters) == null &&
+            db.actorJobs().every((j) => j['id'] != posters) &&
+            db.findActor(a.id)!.photoAssetId == preserved &&
+            db.findManagedAsset(result['poster']) != null &&
+            db.actorUsage(posters).length == usage.length,
+        '删除跨重启有效，保留海报和账单');
     stdout.writeln('actor_ai_test PASS');
   } finally {
     worker.stop();

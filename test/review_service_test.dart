@@ -84,7 +84,7 @@ Future<void> main() async {
           '<a class="directory-person-card" href="/zh-hans/people/pabc"><h2>测试名</h2></a>';
     } else if (uri.path == '/zh-hans/people/pabc') {
       raw =
-          '<h1>测试名</h1><dt>身高</dt><dd>165 cm</dd><dt>出生年月日</dt><dd>1991-03-05</dd><dt>三围（胸／腰／臀）</dt><dd>90（F）/58/89</dd><dt>出道作品</dt><dd>首部影片</dd><dt>所属事务所</dt><dd>测试事务所</dd>';
+          '<h1>测试名</h1><div class="person-gallery"><img src="/regular.jpg" alt="头像"><img src="/portrait.jpg" alt="グラビア"><img src="https://outside.invalid/image.jpg"></div><img src="/unrelated.jpg"><dt>身高</dt><dd>165 cm</dd><dt>出生年月日</dt><dd>1991-03-05</dd><dt>三围（胸／腰／臀）</dt><dd>90（F）/58/89</dd><dt>出道作品</dt><dd>首部影片</dd><dt>所属事务所</dt><dd>测试事务所</dd>';
     } else {
       throw StateError('意料外的请求 $uri');
     }
@@ -131,6 +131,15 @@ Future<void> main() async {
       'candidates': [for (final row in search['items']) row['token']]
     };
     final person = await send('person', args);
+    final portraitProfile = await catalog.person('pabc', portraits: true);
+    final portraits = portraitProfile['portraits'] as List;
+    check(
+        portraits.length == 2 &&
+            portraits.first['url'] == 'https://avpeek.com/portrait.jpg' &&
+            portraits.first['preferred'] == true &&
+            portraits.last['preferred'] == false &&
+            !(await catalog.person('pabc')).containsKey('portraits'),
+        '只筛人物写真，拒绝站外和无关图片，非 AI 流程不增加候选字段');
     check(
         person['missingFields'].contains('debutDescription') &&
             !person['missingFields'].contains('measurements') &&

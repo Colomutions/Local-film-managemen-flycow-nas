@@ -513,6 +513,7 @@ class NasHealthServer {
         'builtinScraping': _scraper?.available ?? false,
         'sourceReview': true,
         'actorAi': true,
+        'companyAi': true,
         'mdcngNfoBatch': true,
         'mdcngActors': mdcngActorAvailability.isAvailable,
         'profilePackages': true,
