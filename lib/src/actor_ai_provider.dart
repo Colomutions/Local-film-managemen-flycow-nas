@@ -22,6 +22,7 @@ const imageModels = [
   'gpt-image-2.6-sunburst',
   'gpt-image-2'
 ];
+const grokImageModels = ['grok-imagine-image-2.0', 'grok-imagine-image'];
 const deepSeekModels = ['deepseek-flash', 'deepseek-v4-pro'];
 const _astraEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const _efforts = {
@@ -38,9 +39,15 @@ String _validKey(dynamic value) {
   return value;
 }
 
-List<String> actorModelIds(ReviewMap response, {required bool deepSeek}) {
-  final data = response['data'];
-  if (data is! List) throw ArgumentError('模型列表格式不兼容，需要 data 数组，请核对模型列表路径');
+List<String> actorModelIds(ReviewMap response,
+    {required bool deepSeek, bool grok = false}) {
+  // Grok's image-only catalog uses models, compatible relays use data.
+  final imageCatalog = grok && response['models'] is List;
+  final data = response[imageCatalog ? 'models' : 'data'];
+  if (data is! List)
+    throw ArgumentError(grok
+        ? '模型列表格式不兼容，需要 models 或 data 数组，请核对模型列表路径'
+        : '模型列表格式不兼容，需要 data 数组，请核对模型列表路径');
   final ids = <String>{};
   for (final row in data) {
     final id = row is Map ? row['id'] : row;
@@ -48,6 +55,11 @@ List<String> actorModelIds(ReviewMap response, {required bool deepSeek}) {
         !_modelId.hasMatch(id) ||
         (deepSeek && !deepSeekModels.contains(id))) continue;
     ids.add(id);
+    if (imageCatalog && row is Map && row['aliases'] is List) {
+      ids.addAll((row['aliases'] as List)
+          .whereType<String>()
+          .where(_modelId.hasMatch));
+    }
     if (ids.length > 5000) throw ArgumentError('模型列表过大，请直接填写模型 ID');
   }
   if (ids.isEmpty) throw ArgumentError('未找到可选模型，请核对模型权限或手填 ID');
@@ -63,6 +75,14 @@ const openAiDefaults = <String, dynamic>{
   'textProtocol': 'responses',
   'useReference': true,
   'allowHttp': false,
+};
+
+const grokDefaults = <String, dynamic>{
+  'grokBaseUrl': 'https://api.grok.com/v1',
+  'grokModelsPath': '/image-generation-models',
+  'grokGeneratePath': '/images/generations',
+  'grokEditPath': '/images/edits',
+  'grokAllowHttp': false,
 };
 
 // Path fields can never change the origin that receives the credential.
@@ -105,12 +125,19 @@ class ActorAiEndpoint {
   ActorAiEndpoint(this.config, {required this.image});
   final ReviewMap config;
   final bool image;
-  String get model => config[image ? 'image' : 'text'];
-  String get provider => image ? 'openai' : config['textProvider'];
+  String get provider =>
+      image ? config['imageProvider'] ?? 'openai' : config['textProvider'];
+  bool get grok => image && provider == 'grok';
+  String get model => config[grok
+      ? 'grokImage'
+      : image
+          ? 'image'
+          : 'text'];
   bool get deepSeek => provider == 'deepseek';
   bool get chat => !image && !deepSeek && config['textProtocol'] == 'chat';
-  bool get custom =>
-      !deepSeek && config['openaiBaseUrl'] != openAiDefaults['openaiBaseUrl'];
+  bool get custom => grok
+      ? config['grokBaseUrl'] != grokDefaults['grokBaseUrl']
+      : !deepSeek && config['openaiBaseUrl'] != openAiDefaults['openaiBaseUrl'];
   bool get uploadReference => image && config['useReference'] == true;
   String get protocol => image
       ? 'Images'
@@ -125,6 +152,16 @@ class ActorAiEndpoint {
   Uri uri({bool models = false, bool edit = false}) {
     if (deepSeek)
       return Uri.https('api.deepseek.com', models ? '/models' : '/responses');
+    if (grok) {
+      final base =
+          _baseUrl(config['grokBaseUrl'], config['grokAllowHttp'] == true);
+      final field = models
+          ? 'grokModelsPath'
+          : edit
+              ? 'grokEditPath'
+              : 'grokGeneratePath';
+      return Uri.parse(base + _path(config[field]));
+    }
     final base = _baseUrl(config['openaiBaseUrl'], config['allowHttp'] == true);
     final field = models
         ? 'modelsPath'
@@ -136,7 +173,11 @@ class ActorAiEndpoint {
     return Uri.parse(base + _path(config[field]));
   }
 
-  double reserve(String prompt) {
+  double reserve(String prompt, {bool reference = false, bool trial = false}) {
+    if (grok && !custom && model == grokImageModels.first) {
+      // One 1K image, plus at most one input image.
+      return ((trial ? 4 : 6) + (reference ? 1 : 0)) / 100;
+    }
     if (image) return 0.30;
     final rate = textRates[model];
     if (custom || rate == null) return 0.05;
@@ -146,6 +187,10 @@ class ActorAiEndpoint {
   }
 
   double? estimate(ReviewMap usage) {
+    if (grok) {
+      final ticks = usage['costTicks'];
+      return !custom && ticks is int && ticks >= 0 ? ticks / 1e10 : null;
+    }
     if (custom ||
         (image
             ? !imageModels.take(2).contains(model)
@@ -163,11 +208,15 @@ String get aiDay => DateTime.now()
 class ActorAiSettings {
   ActorAiSettings(this.db);
   final NasLibraryDatabase db;
-  static const providers = ['deepseek', 'openai'];
+  static const textProviders = ['deepseek', 'openai'];
+  static const providers = [...textProviders, 'grok'];
   ReviewMap get data {
     final stored = db.actorAiSettings;
     return {
       ...openAiDefaults,
+      ...grokDefaults,
+      'imageProvider': 'openai',
+      'grokImage': grokImageModels.first,
       'textProvider':
           deepSeekModels.contains(stored['text']) ? 'deepseek' : 'openai',
       'text': 'gpt-6-luna',
@@ -190,6 +239,9 @@ class ActorAiSettings {
       'texts': {...textRates.keys, config['text']}.toList(),
       'images': {...imageModels, config['image']}.toList(),
       'endpointDefaults': openAiDefaults,
+      'grokDefaults': grokDefaults,
+      'grokCatalogFallback': true,
+      'grokImages': {...grokImageModels, config['grokImage']}.toList(),
       'modelCatalog': true,
       'reasoningOptions': _efforts,
     };
@@ -227,7 +279,10 @@ class ActorAiSettings {
 
   String key(String provider) {
     final encoded = data[provider];
-    if (encoded == null) throw ArgumentError('请先设置 $provider API Key');
+    if (encoded == null) {
+      throw ArgumentError(
+          '请先设置 ${provider == 'grok' ? 'Grok' : provider} API Key');
+    }
     try {
       return utf8.decode(_crypt(provider, false, base64Decode(encoded)));
     } catch (_) {
@@ -242,34 +297,37 @@ class ActorAiSettings {
     if (b['version'] != config['version']) throw ArgumentError('设置已更改，请重新打开');
     final provider = b['provider'];
     if (!providers.contains(provider)) throw ArgumentError('未知服务商');
-    config['textProvider'] = provider;
-    if (provider == 'openai') {
-      final http = b['allowHttp'] == true;
-      final base = _baseUrl(b['openaiBaseUrl'], http);
-      if (base != config['openaiBaseUrl'] && b['key'] == null) {
+    final grok = provider == 'grok';
+    config[grok ? 'imageProvider' : 'textProvider'] = provider;
+    if (provider != 'deepseek') {
+      final urlKey = grok ? 'grokBaseUrl' : 'openaiBaseUrl';
+      final httpKey = grok ? 'grokAllowHttp' : 'allowHttp';
+      final pathKey = grok ? 'grokModelsPath' : 'modelsPath';
+      final http = b[httpKey] == true;
+      final base = _baseUrl(b[urlKey], http);
+      if (base != config[urlKey] && b['key'] == null) {
         throw ArgumentError('基础地址已更改，请输入对应的密钥');
       }
-      config.addAll({
-        'openaiBaseUrl': base,
-        'allowHttp': http,
-        'modelsPath': _path(b['modelsPath'])
-      });
+      config.addAll({urlKey: base, httpKey: http, pathKey: _path(b[pathKey])});
     }
     return (
-      ActorAiEndpoint(config, image: false),
+      ActorAiEndpoint(config, image: grok),
       b.containsKey('key') ? _validKey(b['key']) : key(provider)
     );
   }
 
   void save(ReviewMap b) {
-    final config = data;
+    final previous = data;
+    final config = {...previous};
     if (b.containsKey('version') && b['version'] != config['version'])
       throw ArgumentError('设置已更改，请重新打开');
-    final previous = config['openaiBaseUrl'];
     final previousModel = config['text'];
     for (final k in [
       'text',
       'image',
+      'imageProvider',
+      'grokImage',
+      ...grokDefaults.keys,
       'limit',
       'mode',
       'textProvider',
@@ -283,23 +341,37 @@ class ActorAiSettings {
           deepSeekModels.contains(b['text']) ? 'deepseek' : 'openai';
     }
     if (config['allowHttp'] is! bool ||
+        config['grokAllowHttp'] is! bool ||
         config['useReference'] is! bool ||
         !['responses', 'chat'].contains(config['textProtocol']) ||
-        !providers.contains(config['textProvider']))
+        !textProviders.contains(config['textProvider']) ||
+        !['openai', 'grok'].contains(config['imageProvider'])) {
       throw ArgumentError('服务商或协议无效');
-    config['openaiBaseUrl'] =
-        _baseUrl(config['openaiBaseUrl'], config['allowHttp']);
-    if (!config['openaiBaseUrl'].startsWith('http://'))
-      config['allowHttp'] = false;
-    if (config['openaiBaseUrl'] != previous &&
-        config['openai'] != null &&
-        !b.containsKey('openai')) {
-      throw ArgumentError('更改基础地址时，请重新输入对应的 OpenAI 兼容密钥或删除旧密钥');
     }
-    for (final k in ['modelsPath', 'textPath', 'generatePath', 'editPath']) {
+    for (final provider in ['openai', 'grok']) {
+      final url = '${provider}BaseUrl';
+      final http = provider == 'grok' ? 'grokAllowHttp' : 'allowHttp';
+      config[url] = _baseUrl(config[url], config[http]);
+      if (!config[url].startsWith('http://')) config[http] = false;
+      if (config[url] != previous[url] &&
+          config[provider] != null &&
+          !b.containsKey(provider)) {
+        final label = provider == 'grok' ? 'Grok' : 'OpenAI 兼容';
+        throw ArgumentError('更改基础地址时，请重新输入对应的 $label 密钥或删除旧密钥');
+      }
+    }
+    for (final k in [
+      'modelsPath',
+      'textPath',
+      'generatePath',
+      'editPath',
+      'grokModelsPath',
+      'grokGeneratePath',
+      'grokEditPath'
+    ]) {
       config[k] = _path(config[k]);
     }
-    for (final k in ['text', 'image']) {
+    for (final k in ['text', 'image', 'grokImage']) {
       final name = config[k];
       if (name is! String || !_modelId.hasMatch(name))
         throw ArgumentError('请填写有效的模型 ID');
@@ -339,6 +411,40 @@ class ActorAiProvider {
   final _clients = <String, HttpClient>{};
   void abort(String id) => _clients.remove(id)?.close(force: true);
 
+  // Only a manual GET may try another catalog on the same relay. Never
+  // replay a generation or an edit, or change a user-defined path.
+  Future<ReviewMap> modelCatalog(
+      String id, ActorAiEndpoint endpoint, String key) async {
+    Future<ReviewMap> lookup(ActorAiEndpoint target) =>
+        request(id, target, key).timeout(const Duration(seconds: 15));
+    ReviewMap response;
+    try {
+      response = await lookup(endpoint);
+    } on AiHttpFailure catch (e) {
+      if (!endpoint.grok ||
+          !endpoint.custom ||
+          endpoint.config['grokModelsPath'] != grokDefaults['grokModelsPath'] ||
+          (e.status != 404 && e.status != 405)) rethrow;
+      endpoint = ActorAiEndpoint(
+          {...endpoint.config, 'grokModelsPath': '/models'},
+          image: true);
+      try {
+        response = await lookup(endpoint);
+      } on AiHttpFailure catch (second) {
+        if (second.status != 404 && second.status != 405) rethrow;
+        throw ArgumentError(
+            '中转未提供 /image-generation-models 或 /models，请核对 Grok 请求路径或手填图片模型 ID');
+      }
+    }
+    final ids = actorModelIds(response,
+        deepSeek: endpoint.deepSeek, grok: endpoint.grok);
+    if (ids.any((model) => model.contains(key))) throw const FormatException();
+    return {
+      'models': ids,
+      if (endpoint.grok) 'grokModelsPath': endpoint.config['grokModelsPath'],
+    };
+  }
+
   Future<ReviewMap> request(String id, ActorAiEndpoint endpoint, String key,
       {String? prompt, List<int>? reference, bool trial = false}) async {
     final ds = endpoint.deepSeek,
@@ -354,9 +460,29 @@ class ActorAiProvider {
       req.followRedirects = false;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $key');
       if (prompt != null) {
+        final format = reference == null
+            ? null
+            : switch (reference.first) {
+                137 => 'png',
+                82 => 'webp',
+                _ => 'jpeg',
+              };
         final body = <String, dynamic>{
           'model': model,
-          if (image) ...{
+          if (endpoint.grok) ...{
+            'prompt': prompt,
+            'response_format': 'b64_json',
+            'aspect_ratio': '2:3',
+            if (model == grokImageModels.first) ...{
+              'resolution': '1k',
+              'quality': trial ? 'low' : 'medium',
+            },
+            if (reference != null)
+              'image': {
+                'type': 'image_url',
+                'url': 'data:image/$format;base64,${base64Encode(reference)}',
+              },
+          } else if (image) ...{
             'prompt': prompt,
             'size': '1024x1536',
             'quality': trial ? 'low' : 'medium',
@@ -385,7 +511,7 @@ class ActorAiProvider {
             if (!ds && !trial) ...{'store': false, 'tool_choice': 'required'},
           }
         };
-        if (reference == null) {
+        if (reference == null || endpoint.grok) {
           req.headers.contentType = ContentType.json;
           req.add(utf8.encode(jsonEncode(body)));
         } else {
@@ -398,11 +524,6 @@ class ActorAiProvider {
             line('Content-Disposition: form-data; name="${e.key}"\r\n');
             line(e.value);
           }
-          final format = reference.first == 137
-              ? 'png'
-              : reference.first == 82
-                  ? 'webp'
-                  : 'jpeg';
           line('--$boundary');
           line(
               'Content-Disposition: form-data; name="image[]"; filename="portrait.$format"');
@@ -435,6 +556,13 @@ class ActorAiProvider {
   }
 }
 
+bool _imageBlocked(ReviewMap response) {
+  final data = response['data'];
+  final first = data is List ? data.firstOrNull : null;
+  return response['respect_moderation'] == false ||
+      (first is Map && first['respect_moderation'] == false);
+}
+
 ReviewMap actorTokens(ReviewMap response, bool image) {
   final u = response['usage'] as Map? ?? {};
   final details =
@@ -445,7 +573,9 @@ ReviewMap actorTokens(ReviewMap response, bool image) {
     'output': count(u['output_tokens'] ?? u['completion_tokens']),
     'cached': count(details['cached_tokens']),
     'imageInput': count(details['image_tokens']),
-    'images': image ? 1 : 0,
+    'images': image && !_imageBlocked(response) ? 1 : 0,
+    if (image && u['cost_in_usd_ticks'] is int)
+      'costTicks': u['cost_in_usd_ticks'],
     'searches': max(
         max(count(u['server_tool_use']?['web_search_requests']),
             actorHasCitation(response) ? 1 : 0),
@@ -507,8 +637,12 @@ ReviewMap actorAnswer(ReviewMap response) {
 }
 
 Uint8List actorImage(ReviewMap response) {
-  final item = response['data'].first;
-  final encoded = item['b64_json'];
+  final data = response['data'];
+  final item = data is List ? data.firstOrNull : null;
+  if (_imageBlocked(response)) {
+    throw ArgumentError('服务商的内容审核未通过，未生成可用图片');
+  }
+  final encoded = item is Map ? item['b64_json'] : null;
   if (encoded is! String || encoded.isEmpty) {
     throw ArgumentError('图片接口未返回 b64_json，请选择支持 Base64 的兼容接口');
   }

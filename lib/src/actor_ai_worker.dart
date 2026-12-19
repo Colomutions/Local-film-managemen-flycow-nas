@@ -46,7 +46,7 @@ extension _ActorWorker on ActorAi {
 
   Future<void> _execute(ReviewMap j, int epoch) async {
     if (_company(j)) return _executeCompany(j, epoch);
-    if (j['auto'] != true) _actor(j['actor']);
+    if (j['actor'] != null) _actor(j['actor']);
     final errors = j['errors'] as Map;
     if (j['posterOnly'] != true &&
         errors['text'] == null &&
@@ -70,7 +70,8 @@ extension _ActorWorker on ActorAi {
         errors['text'] = "${j['step']} · ${_reason(e)}";
       }
     }
-    if (j['poster'] == null && j['mode'] != 'none') {
+    if ((j['poster'] == null || j['remakePoster'] == true) &&
+        j['mode'] != 'none') {
       _step(j, epoch, '查找真实写真');
       try {
         await _poster(j, epoch);
@@ -82,6 +83,30 @@ extension _ActorWorker on ActorAi {
       }
     }
     _check(j, epoch);
+    _selectDefaults(j);
+    if (errors.isNotEmpty &&
+        j['auto'] == true &&
+        j['actor'] == null &&
+        _hits(j).isNotEmpty) {
+      _finish(j, 'confirm', '发现来源绑定或重名档案，请核实身份');
+      return;
+    }
+    if (errors.isNotEmpty) {
+      _finish(
+          j,
+          _candidates(j).isNotEmpty || j['textDone'] == true
+              ? 'partial'
+              : 'failed',
+          errors.values.join('\n'));
+    } else if (j['auto'] == true && j['actor'] == null) {
+      _step(j, epoch, '自动建档');
+      db.transaction(() => _auto(j));
+    } else {
+      _finish(j, 'ready', '等待选择资料和海报');
+    }
+  }
+
+  void _selectDefaults(ReviewMap j) {
     final values = j['values'] as Map, base = j['base'] as Map;
     final defaults = {
       for (final k in values.keys)
@@ -98,19 +123,6 @@ extension _ActorWorker on ActorAi {
         : {...chosen, ...defaults.where((k) => !strings(j['seen']).contains(k))}
             .toList();
     j['seen'] = [...values.keys, if (j['poster'] != null) 'photoAssetId'];
-    if (errors.isNotEmpty) {
-      _finish(
-          j,
-          values.isNotEmpty || j['poster'] != null || j['textDone'] == true
-              ? 'partial'
-              : 'failed',
-          errors.values.join('\n'));
-    } else if (j['auto'] == true) {
-      _step(j, epoch, '自动建档');
-      db.transaction(() => _auto(j));
-    } else {
-      _finish(j, 'ready', '等待选择资料和海报');
-    }
   }
 
   String _reason(Object e) {
@@ -197,13 +209,18 @@ extension _ActorWorker on ActorAi {
   }
 
   Future<void> _sources(ReviewMap j, int epoch) async {
-    final base = j['base'] as ReviewMap,
-        seed = j['seed'] as ReviewMap? ?? <String, dynamic>{};
-    final values = j['values'] as Map;
     if (j['auto'] != true) {
       await _lookup(j, epoch, portraits: j['mode'] != 'none');
     }
-    final profiles = j['profiles'] as Map;
+    _mergeSources(j);
+  }
+
+  // Pre-query identity matches only have the confirmed seed and cached profiles.
+  void _mergeSources(ReviewMap j) {
+    final base = j['base'] as ReviewMap,
+        seed = j['seed'] as ReviewMap? ?? <String, dynamic>{};
+    final values = j['values'] as Map;
+    final profiles = j['profiles'] as Map? ?? <String, dynamic>{};
     final conflicts = strings(j['conflicts']).toSet()..remove('measurements');
     for (final site in ['javtool', 'avpeek']) {
       final p = profiles[site] as Map?;
@@ -241,9 +258,12 @@ extension _ActorWorker on ActorAi {
     // Old descriptions may be work titles or career histories.
     if (j['full'] == true) data.remove('debutDescription');
     final hasMeasurements = j['values']['measurements'] != null;
+    final resume =
+        j.remove('refreshText') != true && (j['retryCount'] ?? 0) > 0;
     final needed = _aiFields
         .where((k) =>
             (j['full'] == true || data[k] == null) &&
+            !(resume && j['values'][k] != null) &&
             !(k == 'measurements' && hasMeasurements) &&
             !(k == 'birthMonth' && data['birthDate'] != null))
         .toList();
@@ -286,19 +306,38 @@ ${jsonEncode(context)}''';
           actorMeasurements(clean(raw['measurements'])) == null) {
         raw.remove('measurements');
       }
-      final fields = _validated(raw);
       if (actorTokens(response, false)['searches'] == 0) {
         throw ArgumentError('服务未返回联网检索记录，已保留原有资料');
       }
-      if (fields.keys.any((k) => !needed.contains(k)))
-        throw ArgumentError('模型返回了未请求的字段');
+      final fields = <String, dynamic>{};
+      final invalid = <String>[];
+      for (final k in raw.keys.cast<String>()) {
+        try {
+          final value = _validated({k: raw[k]});
+          if (value.isEmpty) continue;
+          if (!needed.contains(k)) {
+            if (resume && j['values'][k] != null) continue;
+            invalid.add(k);
+            continue;
+          }
+          fields.addAll(value);
+        } on ArgumentError {
+          invalid.add(k);
+        }
+      }
       if (fields.containsKey('birthDate') &&
           fields.containsKey('birthMonth') &&
-          !fields['birthDate'].startsWith(fields['birthMonth']))
-        throw ArgumentError('出生日期不一致');
+          !fields['birthDate'].startsWith(fields['birthMonth'])) {
+        fields.remove('birthDate');
+        fields.remove('birthMonth');
+        invalid.addAll(['birthDate', 'birthMonth']);
+      }
       if (j['auto'] == true && fields.containsKey('stageName'))
         fields.remove('stageName');
       j['values'].addAll(fields);
+      if (invalid.isNotEmpty) {
+        throw ArgumentError('${invalid.length} 项资料不符合要求，已保留其余有效资料');
+      }
       // Record original misses independently of later edits to the draft.
       j['missingFields'] = [
         for (final k in needed)
@@ -413,7 +452,11 @@ ${jsonEncode(context)}''';
       _check(j, epoch);
       raw = photo.portrait;
       if (raw == null) {
-        j['style'] ??= _style(null);
+        // An old queued job can still carry a style that has been retired.
+        if (!posterScenes.containsKey(clean(j['style']).split('，').first)) {
+          j['style'] = _style(null);
+          j.remove('requested');
+        }
         final endpoint = ActorAiEndpoint(settings.data, image: true);
         final reference = endpoint.uploadReference ? photo.reference : null;
         _step(j, epoch, reference == null ? '文生图' : '参考图编辑');
@@ -429,14 +472,16 @@ ${jsonEncode(context)}''';
       }
     }
     j['portraitVersion'] = 2;
-    j['posterSource'] = j['rendered'] == true ? 'creative' : 'photo';
-    _step(j, epoch, '裁剪与排字');
+    final creative = j['rendered'] == true;
+    _step(j, epoch, creative ? '检查正脸与排字' : '裁剪与排字');
     final bytes = await compose(raw!, j['values']['stageName'] ?? j['name'],
-        j['values']['romanizedName'] ?? j['base']['romanizedName'] ?? '');
-    await _savePoster(j, epoch, bytes);
+        j['values']['romanizedName'] ?? j['base']['romanizedName'] ?? '',
+        creative: creative);
+    await _savePoster(j, epoch, bytes, creative ? 'creative' : 'photo');
   }
 
-  Future<void> _savePoster(ReviewMap j, int epoch, List<int> bytes) async {
+  Future<void> _savePoster(
+      ReviewMap j, int epoch, List<int> bytes, String source) async {
     _check(j, epoch);
     final id = j['id'] as String;
     final asset = newUuidV4();
@@ -454,6 +499,8 @@ ${jsonEncode(context)}''';
           fileName: filename,
           mimeType: 'image/jpeg');
       j['poster'] = asset;
+      j['posterSource'] = source;
+      j.remove('remakePoster');
       if (!_company(j)) db.rememberActorPoster(asset, j);
       db.clearActorRender(id);
       db.saveActorJob(j);
@@ -473,7 +520,7 @@ ${jsonEncode(context)}''';
       final key = settings.key(endpoint.provider);
       final call = newUuidV4();
       db.transaction(() {
-        _reserve(call, j['id'], endpoint, prompt);
+        _reserve(call, j['id'], endpoint, prompt, reference: reference != null);
         j['call'] = call;
         db.saveActorJob(j);
       });

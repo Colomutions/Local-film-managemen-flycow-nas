@@ -39,6 +39,33 @@ with patch.object(poster, "frontal_faces", return_value=[face]):
     assert crop.getpixel((320, 35)) == (255, 255, 255)
 
 
+# A false box from a neckline is insufficient without two plausible eyes.
+assert not poster.eye_pair([])
+assert not poster.eye_pair([(25, 45, 34, 34)])
+assert not poster.eye_pair([(24, 45, 34, 34), (28, 47, 34, 34)])
+assert not poster.eye_pair([(24, 24, 34, 34), (91, 67, 34, 34)])
+assert poster.eye_pair([(24, 45, 34, 34), (91, 53, 34, 34)])
+with patch.object(poster, "generated_face", return_value=face):
+    crop, offset = poster.portrait(canvas, creative=True)
+    # A generated 2:3 frame keeps the entire top and bottom, even with a
+    # small face that would normally trigger a second zoom.
+    assert crop.tobytes() == canvas.resize((600, 900), Image.Resampling.LANCZOS).tobytes()
+    assert offset == 28
+with patch.object(poster, "generated_face", side_effect=poster.MissingPortraitFace):
+    try:
+        poster.portrait(canvas, creative=True)
+        raise AssertionError("missing face should block creative posters")
+    except poster.MissingPortraitFace:
+        pass
+with patch.object(poster, "generated_face", return_value=(120, 180, 120, 120)):
+    tall = Image.new("RGB", (400, 1100), "white")
+    ImageDraw.Draw(tall).rectangle((120, 128, 240, 300), fill="red")
+    crop, _ = poster.portrait(tall, creative=True)
+    assert crop.size == (600, 900)
+    assert crop.getpixel((280, 0)) == (255, 255, 255)
+    assert crop.getpixel((280, 130)) == (255, 0, 0)
+
+
 for size, fmt in [((1580, 800), "JPEG"), ((1024, 1536), "PNG"), ((300, 900), "WEBP")]:
     source = io.BytesIO()
     base = Image.new("RGB", size, "#123456")

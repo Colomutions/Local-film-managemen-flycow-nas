@@ -17,23 +17,67 @@ def prepare(source):
     return photo
 
 
-def frontal_faces(photo):
+class FaceDetectorUnavailable(Exception):
+    pass
+
+
+class MissingPortraitFace(Exception):
+    pass
+
+
+def cascade(name):
     try:
         import cv2
-        import numpy as np
-        cascade_dir = getattr(getattr(cv2, "data", None), "haarcascades",
-                              "/usr/share/opencv4/haarcascades")
-        detector = cv2.CascadeClassifier(os.path.join(
-            cascade_dir, "haarcascade_frontalface_default.xml"))
+        directory = getattr(getattr(cv2, "data", None), "haarcascades",
+                            "/usr/share/opencv4/haarcascades")
+        detector = cv2.CascadeClassifier(os.path.join(directory, "haarcascade_" + name + ".xml"))
         if not detector.empty():
-            gray = np.array(photo.convert("L"))
-            faces = detector.detectMultiScale(gray, 1.1, 6, minSize=(36, 36))
-            return sorted((tuple(map(int, face)) for face in faces),
-                          key=lambda r: r[2] * r[3], reverse=True)
+            return detector
     except (ImportError, AttributeError):
         pass
-    # An unavailable detector is distinct from detecting no frontal face.
-    return None
+    raise FaceDetectorUnavailable(name)
+
+
+def frontal_faces(photo):
+    try:
+        detector = cascade("frontalface_default")
+    except FaceDetectorUnavailable:
+        return None
+    import numpy as np
+    gray = np.array(photo.convert("L"))
+    faces = detector.detectMultiScale(gray, 1.1, 6, minSize=(36, 36))
+    return sorted((tuple(map(int, face)) for face in faces),
+                  key=lambda r: r[2] * r[3], reverse=True)
+
+
+def eye_pair(eyes):
+    # Coordinates are normalized to a 160 x 160 face. A neckline or a
+    # garment pattern can pass the frontal cascade on its own.
+    centers = [(x + w / 2, y + h / 2) for x, y, w, h in eyes]
+    return any(18 <= lx <= 72 and 88 <= rx <= 142 and 36 <= rx - lx <= 100
+               and 30 <= ly <= 88 and 30 <= ry <= 88 and abs(ly - ry) <= 26
+               for lx, ly in centers for rx, ry in centers)
+
+
+def generated_face(photo):
+    detector = cascade("frontalface_default")
+    eyes = cascade("eye")
+    import cv2
+    import numpy as np
+    # Work at poster scale, but crop from the best available source.
+    scale = min(1200 / photo.width, 900 / photo.height)
+    size = (max(1, round(photo.width * scale)), max(1, round(photo.height * scale)))
+    gray = np.array(photo.convert("L").resize(size, Image.Resampling.LANCZOS))
+    for view in (gray, cv2.equalizeHist(gray)):
+        faces = detector.detectMultiScale(view, 1.06, 4, minSize=(48, 48))
+        for x, y, w, h in sorted(faces, key=lambda r: -int(r[2])):
+            if y < .15 * h or y + h / 2 > .6 * size[1]:
+                continue
+            patch = cv2.resize(view[y:y+h, x:x+w], (160, 160))[:104]
+            hits = eyes.detectMultiScale(patch, 1.08, 4, minSize=(16, 16), maxSize=(58, 58))
+            if eye_pair(hits):
+                return tuple(round(float(v) / scale) for v in (x, y, w, h))
+    raise MissingPortraitFace()
 
 
 def portrait_score(photo, faces):
@@ -73,23 +117,31 @@ def inspect(data):
     return portrait_score(photo, frontal_faces(photo))
 
 
-def portrait(source):
+def portrait(source, *, creative=False):
     photo = prepare(source)
-    faces = frontal_faces(photo)
-    face = faces[0] if faces else None
+    if creative:
+        face = generated_face(photo)
+    else:
+        faces = frontal_faces(photo)
+        face = faces[0] if faces else None
     crop_h = min(photo.height, photo.width * 1.5)
     if face is not None:
         x, y, w, h = face
-        # Keep roughly four face heights, with headroom above the eyes.
-        crop_h = min(crop_h, 4.5 * h)
+        # Generated images are already composed. Never zoom them again.
+        if not creative:
+            crop_h = min(crop_h, 4.5 * h)
         focus_x, focus_y = x + w / 2, y + h / 2
         top = focus_y - .265 * crop_h
+        if creative:
+            top = min(top, y - .5 * h)
     else:
         focus_x = photo.width / 2
         top = (photo.height - crop_h) * .18
     crop_w = crop_h * 2 / 3
     left = max(0, min(photo.width - crop_w, focus_x - crop_w * .54))
     top = max(0, min(photo.height - crop_h, top))
+    if creative and (left > x or top > y or left + crop_w < x + w or top + crop_h < y + h):
+        raise MissingPortraitFace()
     # Crop before scaling to avoid allocating a full zoomed image.
     box = (left, top, min(photo.width, left + crop_w), min(photo.height, top + crop_h))
     out = photo.resize((600, 900), Image.Resampling.LANCZOS, box=box)
@@ -99,9 +151,9 @@ def portrait(source):
     return out, offset
 
 
-def compose(data, name, roman):
+def compose(data, name, roman, *, creative=False):
     source = Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP"))
-    out, offset = portrait(source)
+    out, offset = portrait(source, creative=creative)
     name = "".join(name.split())[:32]
     step = min(62, (874 - offset) // max(1, len(name)))
     face = ImageFont.truetype(FONT, max(6, int(step * .83)), index=0 if os.name == "nt" else 2)
@@ -212,6 +264,13 @@ if __name__ == "__main__":
     data = sys.stdin.buffer.read()
     if len(sys.argv) == 4 and sys.argv[1] == "--brand":
         brand_poster(data, *sys.argv[2:4]).save(sys.stdout.buffer, "JPEG", quality=95)
+    elif len(sys.argv) == 4 and sys.argv[1] == "--creative":
+        try:
+            compose(data, *sys.argv[2:4], creative=True).save(sys.stdout.buffer, "JPEG", quality=94)
+        except MissingPortraitFace:
+            sys.exit(20)
+        except FaceDetectorUnavailable:
+            sys.exit(21)
     elif sys.argv[1:] == ["--inspect"]:
         print(inspect(data))
     else:

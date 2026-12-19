@@ -325,6 +325,16 @@ Future<void> main() async {
             db.findMovie(second)!.publisherId == null &&
             provider.text == before,
         '只勾选制作商独立建档，不改发行商。未配置时仍能落地海报');
+    final failedBrand = await enqueue(beta, {'mode': 'none', 'full': true});
+    await wait(failedBrand, 'failed');
+    final total = db.actorJobs().length;
+    check(await enqueue(beta, {'mode': 'none', 'full': true}) == failedBrand,
+        '厂商失败后原地重试');
+    await wait(failedBrand, 'failed');
+    check(
+        db.actorJobs().length == total &&
+            db.actorJob(failedBrand)!['retryCount'] == 1,
+        '厂商重试次数和失败记录保留');
     final withoutKey = await enqueue(beta, {'posterOnly': true});
     check(
         (await wait(withoutKey, 'ready'))['posterSource'] == 'logo' &&
@@ -337,7 +347,18 @@ Future<void> main() async {
             !await catalog.companyLogos('javtool', 'TEST-123', 'ALPHA').isEmpty,
         '厂牌不能挪用制作商的标志');
     await send('save', {'openai': 'fixture-only'});
-    await send('retry', ref(partial['id']));
+    final batchRetry = await send('batchRetry', {
+      'retry': 'missing',
+      'items': [
+        {...ref(partial['id']), 'type': 'publisher', 'publisherId': beta},
+        {...ref(failedBrand), 'type': 'publisher', 'publisherId': a.id},
+      ]
+    });
+    check(
+        batchRetry['changed'].length == 1 &&
+            batchRetry['failures'].length == 1 &&
+            db.actorJob(failedBrand)!['status'] == 'failed',
+        '批量重试厂商按 ID 核对，错配跳过');
     await wait(partial['id'], 'applied');
     check(
         db.findPublisher(beta)!.logoAssetId == preserved &&

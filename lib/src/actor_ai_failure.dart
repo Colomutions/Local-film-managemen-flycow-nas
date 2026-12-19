@@ -6,7 +6,9 @@ class AiHttpFailure implements Exception {
   final String? _hint;
   bool get temporary => [429, 500, 502, 503, 504].contains(status);
   String get message => switch (status) {
-        400 => 'HTTP 400 · ${_hint ?? _unknownRejection}',
+        400 || 422 => 'HTTP $status · ${_hint ?? _unknownRejection}',
+        403 when _hint != null && _hint != _unknownRejection =>
+          'HTTP 403 · $_hint',
         401 || 403 => 'HTTP $status，请核对中转地址、对应的密钥和模型权限',
         404 || 405 => 'HTTP $status，请核对基础地址与接口路径，避免重复填写 /v1',
         429 => 'HTTP 429，请检查额度和请求频率',
@@ -16,7 +18,7 @@ class AiHttpFailure implements Exception {
   static Future<AiHttpFailure> read(HttpClientResponse response) async {
     final status = response.statusCode;
     const limit = 16 * 1024;
-    if (status != 400 || response.contentLength > limit)
+    if (![400, 403, 422].contains(status) || response.contentLength > limit)
       return AiHttpFailure(status);
     Future<String?> hint() async {
       final bytes = BytesBuilder(copy: false);
@@ -55,6 +57,7 @@ String _aiErrorHint(Map body) {
     'unsupported_model': '当前接口不支持所选模型',
     'context_length_exceeded': '输入超出模型上下文上限',
     'content_policy_violation': '服务商的内容政策拒绝了请求',
+    'content_moderation': '服务商的内容审核未通过',
     'moderation_blocked': '服务商的内容审核未通过',
     'invalid_image': '图片无效，请检查格式和大小',
     'invalid_image_format': '参考图格式无效',
@@ -75,6 +78,8 @@ String _aiErrorHint(Map body) {
     'max_completion_tokens',
     'max_output_tokens',
     'max_tokens',
+    'aspect_ratio',
+    'resolution',
     'output_format',
     'response_format',
     'model',
@@ -93,6 +98,13 @@ String _aiErrorHint(Map body) {
       codes.keys.where((k) => k == error['type']).firstOrNull;
   final raw = error['message'] ?? nested;
   final message = raw is String ? raw.toLowerCase() : '';
+  if (message.contains('blocked by moderation') ||
+      message.contains('content moderation') ||
+      message.contains('content policy violation') ||
+      message.contains('safety system') ||
+      message.contains('content was flagged')) {
+    return '服务商的内容审核未通过';
+  }
   var param = params.where((p) => p == error['param']).firstOrNull;
   if (param == null) {
     // Some relays only provide a message. Match known names in diagnostic

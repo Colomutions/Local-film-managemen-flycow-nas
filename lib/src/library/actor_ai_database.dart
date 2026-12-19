@@ -88,10 +88,13 @@ extension ActorAiDatabase on NasLibraryDatabase {
     return row == null ? null : jsonDecode(row['payload']);
   }
 
-  List<_Job> actorJobs({bool active = false, int? limit}) => [
+  List<_Job> actorJobs(
+          {bool active = false, bool forEnqueue = false, int? limit}) =>
+      [
         for (final row in _db.select('''SELECT payload FROM actor_ai_jobs
  WHERE status<>'deleted'
- ${active ? "AND status NOT IN ('cancelled','failed','undone','applied')" : ''}
+ ${active || forEnqueue ? "AND status NOT IN ('cancelled','undone','applied')" : ''}
+ ${active && !forEnqueue ? "AND status <> 'failed'" : ''}
  ORDER BY (status='running') DESC,(status='queued') DESC,
  CASE WHEN status='queued' THEN priority ELSE -rowid END LIMIT ?''',
             [limit ?? -1]))

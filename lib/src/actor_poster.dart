@@ -9,18 +9,14 @@ const posterScenes = {
   '女仆服': ['欧式客厅', '复古咖啡厅'],
   '日式浴衣': ['温泉旅馆', '日式庭院'],
   '和服': ['京都街道', '樱花庭院'],
-  '职业西装': ['商务办公室', '落地窗'],
   '晚礼服': ['酒店', '宴会厅'],
   '机车服': ['夜景', '工业街区'],
-  '运动服': ['健身房', '运动场'],
   '度假装': ['海滩', '度假酒店'],
   '居家服': ['温馨卧室', '沙发'],
   '睡衣': ['柔光室内', '酒店套房'],
   '旗袍': ['中式庭院', '茶馆'],
   '风衣': ['秋日街道', '雨夜城市'],
   '婚纱': ['花园', '教堂'],
-  '芭蕾舞服': ['舞蹈室', '舞台'],
-  '赛车服': ['维修区', '赛道'],
 };
 
 String posterStyle(String? requested, List<String> recent) {
@@ -30,13 +26,10 @@ String posterStyle(String? requested, List<String> recent) {
     '空姐制服',
     '旗袍',
     '晚礼服',
-    '职业西装',
     '度假装',
     '女仆服',
     '机车服',
     '日式浴衣',
-    '运动服',
-    '赛车服',
     '睡衣',
     '婚纱',
   ];
@@ -62,7 +55,8 @@ String posterStyle(String? requested, List<String> recent) {
   ].join('，');
 }
 
-typedef PosterComposer = Future<List<int>> Function(List<int>, String, String);
+typedef PosterComposer = Future<List<int>> Function(List<int>, String, String,
+    {required bool creative});
 typedef PortraitInspector = Future<int> Function(List<int>);
 
 Future<int> inspectPortrait(List<int> bytes) async {
@@ -70,8 +64,9 @@ Future<int> inspectPortrait(List<int> bytes) async {
   return int.parse(ascii.decode(result).trim());
 }
 
-Future<List<int>> composePoster(List<int> bytes, String name, String roman) =>
-    _runPoster(bytes, [name, roman]);
+Future<List<int>> composePoster(List<int> bytes, String name, String roman,
+        {bool creative = false}) =>
+    _runPoster(bytes, [if (creative) '--creative', name, roman]);
 
 Future<List<int>> _runPoster(List<int> bytes, List<String> arguments) async {
   final process = await Process.start(
@@ -82,9 +77,17 @@ Future<List<int>> _runPoster(List<int> bytes, List<String> arguments) async {
   try {
     process.stdin.add(bytes);
     await process.stdin.close();
-    if (await process.exitCode.timeout(const Duration(seconds: 45)) != 0)
-      throw ArgumentError('图片解析或排版失败，请检查 NAS 依赖和原图');
+    final status = await process.exitCode.timeout(const Duration(seconds: 45));
     await error;
+    if (status == 20) {
+      throw ArgumentError('AI 成图未检测到完整正脸和双眼，请选择「重新制作海报」');
+    }
+    if (status == 21) {
+      throw ArgumentError('NAS 人脸检测组件不可用，请检查 OpenCV 和检测模型后重试');
+    }
+    if (status != 0) {
+      throw ArgumentError('图片解析或排版失败，请检查 NAS 依赖和原图');
+    }
     return await output;
   } finally {
     process.kill();
@@ -104,11 +107,10 @@ String posterPrompt(String style, String name) {
     '女仆服' => '黑白修身短裙，心形领口，白色蕾丝围裙，高腰剪裁，黑色长袜',
     '日式浴衣' || '和服' => '露出一侧肩线的印花短款浴衣，宽腰带，衣襟交叠固定',
     '护士制服' => '白色修身短裙，低领翻领和浅色长袜',
-    '芭蕾舞服' => '露肩修身舞衣与短款轻盈裙摆',
     '旗袍' => '无袖贴身丝绸短旗袍，精巧水滴领和侧开衩',
     '度假装' => '贴身连体泳装配轻薄敞开的度假罩衫',
-    '运动服' || '赛车服' || '机车服' => '运动短上衣，敞开的短夹克，贴身高腰短裤',
-    '职业西装' || '成年教师职业装' => '短款敞襟西装，缎面低领吊带内搭，修身窄裙',
+    '机车服' => '短款机车皮夹克，金属拉链，贴身内搭和高腰皮短裤',
+    '成年教师职业装' => '衬衫搭配修身高腰裙，细框眼镜',
     '晚礼服' || '婚纱' => '露肩心形领礼服，立体收腰剪裁和高开衩裙摆',
     '睡衣' || '居家服' => '低领吊带缎面短睡裙，细致蕾丝滚边',
     _ => '保留服装的标志性细节，采用修身收腰剪裁，突出锁骨和腿部线条',

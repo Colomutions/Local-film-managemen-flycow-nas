@@ -111,23 +111,30 @@ extension _CompanyAi on ActorAi {
             settings.data[settings.data['textProvider']] != null;
         if (sameRevision && prior['status'] != 'undone' && !configured)
           return prior['id'];
+        if (sameRevision &&
+            configured &&
+            const {'failed', 'partial'}.contains(prior['status'])) {
+          _retry(prior);
+          return prior['id'];
+        }
       }
     } else {
-      for (final j in active ?? db.actorJobs(active: true)) {
-        if (_company(j) &&
-            _series(j) == series &&
-            _entityId(j) == id &&
-            j['fillOnly'] != true &&
-            j['full'] == full &&
-            j['posterOnly'] == posterOnly &&
-            !(posterOnly &&
-                j['status'] == 'ready' &&
-                const {'brand', 'wordmark'}.contains(j['posterSource'])) &&
-            j['mode'] == (poster ? 'brand' : 'none') &&
-            ['queued', 'running', 'ready'].contains(j['status']) &&
-            _sameMap(revisions, j['revisions']) &&
-            _same(j['base'], base)) return j['id'];
-      }
+      final reused = _reuse(
+          active ?? db.actorJobs(forEnqueue: true),
+          (j) =>
+              _company(j) &&
+              _series(j) == series &&
+              _entityId(j) == id &&
+              (j['fillOnly'] != true || j['manualReview'] == true) &&
+              j['full'] == full &&
+              j['posterOnly'] == posterOnly &&
+              !(posterOnly &&
+                  j['status'] == 'ready' &&
+                  const {'brand', 'wordmark'}.contains(j['posterSource'])) &&
+              j['mode'] == (poster ? 'brand' : 'none') &&
+              _sameMap(revisions, j['revisions']) &&
+              _same(j['base'], base));
+      if (reused != null) return reused;
     }
     final j = _new(
         base['name'],
@@ -196,9 +203,12 @@ extension _CompanyAi on ActorAi {
 
   Future<void> _companyText(ReviewMap j, int epoch) async {
     final base = j['base'] as Map, values = j['values'] as Map;
+    final refresh = j.remove('refreshText') == true;
     final needed = _companyKeys(j)
         .where((k) =>
-            k != 'photoAssetId' && (base[k] == null || j['full'] == true))
+            k != 'photoAssetId' &&
+            (refresh || values[k] == null) &&
+            (base[k] == null || j['full'] == true))
         .toSet();
     if (!_series(j)) {
       for (final entry in db.scrapeProfiles('company', j['publisherId'])) {
@@ -371,8 +381,7 @@ extension _CompanyAi on ActorAi {
     }
     _check(j, epoch);
     final bytes = rendered ?? await composeBrand([], name, original);
-    j['posterSource'] = rendered == null ? 'wordmark' : 'logo';
-    await _savePoster(j, epoch, bytes);
+    await _savePoster(j, epoch, bytes, rendered == null ? 'wordmark' : 'logo');
   }
 
   Future<void> _verifyLabels(ReviewMap j, int epoch) async {
@@ -416,7 +425,8 @@ extension _CompanyAi on ActorAi {
         errors['text'] = '${j["step"]} · ${_reason(e)}';
       }
     }
-    if (j['poster'] == null && j['mode'] == 'brand') {
+    if ((j['poster'] == null || j['remakePoster'] == true) &&
+        j['mode'] == 'brand') {
       try {
         await _brandPoster(j, epoch);
       } on _Stopped {
@@ -439,7 +449,7 @@ extension _CompanyAi on ActorAi {
             ...defaults.where((k) => !strings(j['seen']).contains(k))
           }.toList();
     j['seen'] = keys;
-    if (j['fillOnly'] == true) {
+    if (j['fillOnly'] == true && j['manualReview'] != true) {
       db.transaction(() => _writeCompany(j, automatic: true));
     } else if (errors.isNotEmpty) {
       _finish(j, keys.isEmpty ? 'failed' : 'partial', errors.values.join('\n'));
@@ -495,7 +505,8 @@ extension _CompanyAi on ActorAi {
     };
     final errors = j['errors'] as Map;
     final done = (j['after'] as Map).isNotEmpty;
-    if ((automatic || j['fillOnly'] == true) && errors.isNotEmpty) {
+    if ((automatic || j['fillOnly'] == true && j['manualReview'] != true) &&
+        errors.isNotEmpty) {
       _finish(j, done ? 'partial' : 'failed', errors.values.join('\n'));
     } else {
       _finish(

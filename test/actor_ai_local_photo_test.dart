@@ -48,6 +48,43 @@ Future<void> main() async {
     final bytes = jpeg.buffer.asByteData();
     if (bytes.getUint16(sof + 5) != 900 || bytes.getUint16(sof + 7) != 600)
       throw StateError('invalid size');
+    // Resume a cached AI result containing no face. Text candidates must
+    // remain usable and an ordinary retry must not reissue a paid request.
+    worker.stop();
+    final cached = worker.existing(actor.id, {'mode': 'creative'});
+    db.saveActorJob(db.actorJob(cached)!
+      ..addAll({
+        'searched': true,
+        'textDone': true,
+        'rendered': true,
+        'values': {'country': '日本'}
+      }));
+    db.storeActorRender(cached, image);
+    worker.start();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      for (int i = 0; i < 500; i++) {
+        if (!['running', 'queued'].contains(db.actorJob(cached)!['status']))
+          break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      final failed = db.actorJob(cached)!;
+      final error = failed['errors']['poster'] as String?;
+      if (failed['status'] != 'partial' ||
+          failed['poster'] != null ||
+          failed['values']['country'] != '日本' ||
+          db.findActor(actor.id)!.photoAssetId != 'original' ||
+          db.actorRender(cached) == null ||
+          db.actorUsage(cached).isNotEmpty ||
+          error == null ||
+          !(error.contains('完整正脸') || error.contains('人脸检测组件'))) {
+        throw StateError('Missing face should block the poster alone: $failed');
+      }
+      if (attempt == 0) {
+        stdout.writeln(error);
+        await worker.handle(
+            {'op': 'retry', 'id': cached, 'version': failed['version']});
+      }
+    }
     stdout.writeln(
         'actor_ai_local_photo_test PASS, 600x900 JPEG, zero provider calls');
   } finally {

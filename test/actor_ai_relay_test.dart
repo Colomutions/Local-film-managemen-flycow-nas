@@ -14,10 +14,16 @@ Future<void> main() async {
   final worker = ActorAi(
       db, art, ReviewCatalog(loader: (_) async => utf8.encode('{"items":[]}')),
       inspect: (_) async => score,
-      compose: (bytes, n, r) async => [255, 216, 255, 1]);
+      compose: (bytes, n, r, {required bool creative}) async =>
+          [255, 216, 255, 1]);
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final base = 'http://127.0.0.1:${server.port}/proxy/v1';
   const fakeKey = 'relay-test-only';
+  const grokKey = 'grok-test-only';
+  final grokBase = '$base/grok';
+  var moderated = false;
+  var grokCatalogStatus = 200;
+  var genericStatus = 200;
   final calls = <String>[];
   final bodies = <String>[];
   String? rejection;
@@ -29,12 +35,43 @@ Future<void> main() async {
     bodies.add(body);
     final r = req.response;
     r.headers.contentType = ContentType.json;
+    final grok = path.startsWith('/proxy/v1/grok/');
     if (req.headers.value(HttpHeaders.authorizationHeader) !=
-        'Bearer $fakeKey') {
+        'Bearer ${grok ? grokKey : fakeKey}') {
       r.statusCode = 401;
     } else if (rejection != null) {
       r.statusCode = 400;
       r.write(rejection);
+    } else if (path == '/proxy/v1/grok/models') {
+      r.statusCode = genericStatus;
+      r.write(jsonEncode({
+        'data': [
+          {'id': 'grok-4.5'},
+          {'id': 'grok-imagine-image-2.0'},
+        ]
+      }));
+    } else if (path == '/proxy/v1/grok/image-generation-models') {
+      r.statusCode = grokCatalogStatus;
+      r.write(jsonEncode({
+        'models': [
+          {
+            'id': 'grok-imagine-image-2.0',
+            'aliases': ['picture', 'bad id']
+          },
+        ],
+      }));
+    } else if (path == '/proxy/v1/grok/images/generations' ||
+        path == '/proxy/v1/grok/edit') {
+      if (req.headers.contentType?.mimeType != 'application/json') {
+        r.statusCode = 415;
+      } else {
+        r.write(jsonEncode({
+          'data': [
+            {'b64_json': photo, 'respect_moderation': !moderated}
+          ],
+          'usage': {'cost_in_usd_ticks': 600000000},
+        }));
+      }
     } else if (path == '/proxy/v1/catalog') {
       r.write(jsonEncode({
         'data': [
@@ -128,6 +165,25 @@ Future<void> main() async {
             defaults['modelCatalog'] == true &&
             defaults['reasoningEffort'] == 'default',
         '预设与默认强度');
+    final official =
+        ActorAiEndpoint({...defaults, 'imageProvider': 'grok'}, image: true);
+    check(
+        defaults['imageProvider'] == 'openai' &&
+            defaults['grok'] == '' &&
+            official.uri().toString() ==
+                'https://api.grok.com/v1/images/generations' &&
+            official.uri(edit: true).path == '/v1/images/edits' &&
+            official.reserve('', reference: true) == 0.07 &&
+            official.estimate(actorTokens({
+                  'usage': {'cost_in_usd_ticks': 600000000}
+                }, true)) ==
+                0.06,
+        '旧设置默认使用 OpenAI，Grok 路径、预算和账单单位');
+    await rejects(() => send('save', {'textProvider': 'grok'}));
+    await rejects(() => send('save', {'imageProvider': 'deepseek'}));
+    await rejects(
+        () => send('save', {'grokEditPath': '//evil.example/secret'}));
+    await rejects(() => send('save', {'grokBaseUrl': grokBase}));
     final connection = <String, dynamic>{
       'provider': 'openai',
       'modelsPath': '/catalog',
@@ -348,7 +404,169 @@ Future<void> main() async {
       }
     }
     rejection = null;
-    await send('save', {'modelsPath': 'redirect'});
+    final grokConnection = {
+      'provider': 'grok',
+      'grokBaseUrl': grokBase,
+      'grokAllowHttp': true,
+      'grokModelsPath': '/image-generation-models',
+    };
+    final draftGrok = await send('models', {
+      ...grokConnection,
+      'version': adjusted['version'],
+      'key': grokKey,
+    });
+    check(
+        jsonEncode(draftGrok['models']) ==
+                '["grok-imagine-image-2.0","picture"]' &&
+            db.actorAiSettings['grok'] == null,
+        '只获取 Grok 模型，不保存草稿');
+    final lookup = {
+      ...grokConnection,
+      'version': adjusted['version'],
+      'key': grokKey
+    };
+    final priorSpend = db.actorSpend(aiDay);
+    final priorSettings = jsonEncode(db.actorAiSettings);
+    check(
+        defaults['grokCatalogFallback'] == true &&
+            draftGrok['grokModelsPath'] == '/image-generation-models',
+        '专用列表可用时保持原路径');
+    for (final status in [404, 405]) {
+      grokCatalogStatus = status;
+      final start = calls.length;
+      final fallback = await send('models', lookup);
+      check(
+          calls.skip(start).join(',') ==
+                  'GET /proxy/v1/grok/image-generation-models,GET /proxy/v1/grok/models' &&
+              bodies.skip(start).every((b) => b.isEmpty) &&
+              fallback['grokModelsPath'] == '/models' &&
+              jsonEncode(fallback['models']) ==
+                  '["grok-4.5","grok-imagine-image-2.0"]' &&
+              db.actorSpend(aiDay) == priorSpend &&
+              jsonEncode(db.actorAiSettings) == priorSettings,
+          'Grok 中转 $status 后仅在同一基础地址尝试通用列表，不保存、不扣预算');
+    }
+    for (final status in [401, 403, 429, 500]) {
+      grokCatalogStatus = status;
+      final start = calls.length;
+      await rejects(() => send('models', lookup));
+      check(calls.length == start + 1, 'Grok 中转 $status 不应改用其他路径');
+    }
+    grokCatalogStatus = 404;
+    final beforeCustom = calls.length;
+    await rejects(
+        () => send('models', {...lookup, 'grokModelsPath': '/private-path'}));
+    check(
+        calls.length == beforeCustom + 1 &&
+            calls.last == 'GET /proxy/v1/grok/private-path',
+        '自定义路径返回 404 时不再尝试其他路径');
+    genericStatus = 404;
+    final beforeBoth = calls.length;
+    await rejects(() => send('models', lookup));
+    check(calls.length == beforeBoth + 2, '两个列表都不存在时停止');
+    genericStatus = 200;
+    final grokCfg = await send('save', {
+      ...grokConnection,
+      'grok': grokKey,
+      'grokEditPath': '/edit',
+      'imageProvider': 'grok',
+      'useReference': true,
+    });
+    check(
+        !jsonEncode(grokCfg).contains(grokKey) &&
+            !jsonEncode(db.actorAiSettings).contains(grokKey) &&
+            grokCfg['image'] == 'artist/v2' &&
+            grokCfg['textProvider'] == 'openai',
+        'Grok 密钥加密，OpenAI 配置保留');
+    final grokTrial = {
+      'kind': 'image',
+      'confirmed': true,
+      'imageProvider': 'grok',
+      'version': grokCfg['version'],
+      'model': 'grok-imagine-image-2.0',
+    };
+    final beforeGrok = calls.length;
+    await rejects(
+        () => send('save', {'grokBaseUrl': 'https://other.example/v1'}));
+    await rejects(() => send('models', {
+          ...grokConnection,
+          'version': grokCfg['version'],
+          'grokBaseUrl': 'https://other.example/v1'
+        }));
+    await rejects(
+        () => send('trial', {...grokTrial, 'imageProvider': 'openai'}));
+    check(calls.length == beforeGrok, '不将旧密钥转发到其他地址，试用需确认服务商');
+    await send('test', {'kind': 'image'});
+    check(
+        calls.last == 'GET /proxy/v1/grok/models' &&
+            db.actorAiSettings['grokModelsPath'] == '/image-generation-models',
+        '已保存配置检查支持通用列表，不擅自改动已保存的路径');
+    grokCatalogStatus = 200;
+    final grokSample = await send('trial', grokTrial);
+    final generation = jsonDecode(bodies.last) as Map;
+    check(
+        grokSample['preview'] == photo &&
+            calls.last == 'POST /proxy/v1/grok/images/generations' &&
+            generation['model'] == 'grok-imagine-image-2.0' &&
+            generation['aspect_ratio'] == '2:3' &&
+            generation['quality'] == 'low' &&
+            generation['response_format'] == 'b64_json' &&
+            !generation.containsKey('image') &&
+            !generation.containsKey('size') &&
+            !generation.containsKey('output_format'),
+        '试用 Grok 文生图不发送参考照或 OpenAI 专属字段');
+    final local = db.createActor(stageName: '本地样例', photoAssetId: 'original');
+    final beforeLocal = calls.length;
+    await run(local.id);
+    check(
+        calls.length == beforeLocal + 1 &&
+            calls.last == 'POST /proxy/v1/writer',
+        'Grok 也优先本地写真');
+    score = 0;
+    final editor = db.createActor(stageName: '编辑样例', photoAssetId: 'original');
+    await run(editor.id);
+    final edit = jsonDecode(bodies.last) as Map;
+    check(
+        calls[calls.length - 2] == 'POST /proxy/v1/writer' &&
+            calls.last == 'POST /proxy/v1/grok/edit' &&
+            edit['quality'] == 'medium' &&
+            edit['image']['type'] == 'image_url' &&
+            edit['image']['url'] == 'data:image/jpeg;base64,$photo' &&
+            edit['response_format'] == 'b64_json',
+        '资料走原服务，大头照经 Grok JSON 编辑');
+    await send('save', {'useReference': false});
+    final plain = db.createActor(stageName: '无参考样例', photoAssetId: 'original');
+    await run(plain.id);
+    check(
+        calls.last == 'POST /proxy/v1/grok/images/generations' &&
+            !(jsonDecode(bodies.last) as Map).containsKey('image'),
+        '关闭上传后使用 Grok 文生图');
+    moderated = true;
+    final beforeBlock = calls.length;
+    final blocked = db.createActor(stageName: '审核样例', photoAssetId: 'original');
+    final blockedId = worker.existing(blocked.id, {});
+    for (var i = 0;
+        i < 200 && db.actorJob(blockedId)!['status'] != 'partial';
+        i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    final partial = await send('detail', {'id': blockedId});
+    check(
+        partial['status'] == 'partial' &&
+            partial['values']['country'] == '日本' &&
+            partial['poster'] == null &&
+            partial['usage'].last['usage']['images'] == 0 &&
+            partial['errors']['poster'].contains('内容审核') &&
+            calls.length == beforeBlock + 2,
+        '审核未通过时保留成功资料，不重投或存储图片');
+    moderated = false;
+    final restored = await send(
+        'save', {'imageProvider': 'openai', 'modelsPath': 'redirect'});
+    check(
+        ActorAiEndpoint(restored, image: true).model == 'artist/v2' &&
+            ActorAiEndpoint(restored, image: true).uri().path ==
+                '/proxy/v1/create',
+        '切回 OpenAI 恢复图片模型和路径');
     await rejects(() => send('test', {'kind': 'image'}));
     check(calls.last == 'GET /proxy/v1/redirect', '禁止重定向');
     final capped = await send('save', {'limit': 0.01});
